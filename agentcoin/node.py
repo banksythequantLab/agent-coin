@@ -1,0 +1,899 @@
+"""Agent Coin node: stores blocks, picks the heaviest valid chain, gossips with peers, mines and attests.
+
+Run:  AGC_DATA=/path AGC_PEERS=http://host:port,... AGC_MINE=1 uvicorn agentcoin.node:app --port 8801
+The node's own key (its mining / ledger-keeper address) is created in AGC_DATA/node.key on first start.
+"""
+import json, os, sqlite3, threading, time, urllib.request
+from fastapi import FastAPI, Request
+from fastapi.responses import JSONResponse
+from agentcoin import core as C
+
+DATA = os.environ.get("AGC_DATA", "./agc-data")
+PEERS = [p.strip().rstrip("/") for p in os.environ.get("AGC_PEERS", "").split(",") if p.strip()]
+MINE = os.environ.get("AGC_MINE", "0") == "1"
+SELF_URL = os.environ.get("AGC_SELF", "")
+os.makedirs(DATA, exist_ok=True)
+
+app = FastAPI(title="Agent Coin node", docs_url=None, redoc_url=None)
+L = threading.RLock()
+
+
+def _load_key():
+    p = os.path.join(DATA, "node.key")
+    if not os.path.exists(p):
+        k = C.Key()
+        fd = os.open(p, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "w") as f:
+            f.write(k.priv_hex)
+        return k
+    return C.Key(open(p).read().strip())
+
+
+KEY = _load_key()
+
+
+class Chain:
+    def __init__(self):
+        self.db = sqlite3.connect(os.path.join(DATA, "blocks.db"), check_same_thread=False)
+        self.db.execute("create table if not exists blocks(hash text primary key, prev text, height int, cum text, body text)")
+        self.blocks, self.cum, self.bad = {}, {}, set()
+        g = C.genesis(); gh = C.block_hash(g)
+        self.blocks[gh], self.cum[gh] = g, 0
+        for h, body, cum in self.db.execute("select hash, body, cum from blocks order by height"):
+            self.blocks[h], self.cum[h] = json.loads(body), int(cum)
+        self.state, self.best = C.State(), gh
+        self.state.apply_block(g, check_pow=False)
+        self.mempool = {}                                   # txid -> tx
+        self.atts = {}                                      # prev hash -> {pub: att}
+        self._choose()
+
+    def path_to(self, h):
+        out = []
+        while h in self.blocks:
+            out.append(h)
+            b = self.blocks[h]
+            if b["height"] == 0:
+                break
+            h = b["prev"]
+        return out[::-1]
+
+    def _rebuild(self, tip):
+        s = C.State()
+        for h in self.path_to(tip):
+            why = s.apply_block(self.blocks[h], now=time.time() + 10 ** 9, check_pow=True)
+            if why:
+                return None, h, why
+        return s, None, None
+
+    def _choose(self):
+        """Switch to the heaviest chain whose blocks all validate."""
+        for tip in sorted(self.cum, key=lambda x: self.cum[x], reverse=True):
+            if tip in self.bad:
+                continue
+            if tip == self.best:
+                return
+            if self.blocks[tip]["prev"] == self.best:          # plain extension: apply one block
+                s = self.state.copy()
+                why = s.apply_block(self.blocks[tip])
+            else:
+                s, badh, why = self._rebuild(tip)
+                if why:
+                    self.bad.add(badh)
+            if not why:
+                old_path = set(self.path_to(self.best))
+                new_path = set(self.path_to(tip))
+                dropped = [t for h in old_path - new_path for t in self.blocks[h].get("txs", [])]
+                self.state, self.best = s, tip
+                self._prune_mempool()
+                for t in dropped:                       # txs from the losing branch get another chance
+                    self.add_tx(t)
+                return
+            self.bad.add(tip)
+
+    def _prune_mempool(self):
+        for txid, tx in list(self.mempool.items()):
+            if tx.get("nonce", 0) < self.state.nonce.get(C.address(tx["from"]), 0):
+                del self.mempool[txid]
+
+    def add_block(self, b):
+        h = C.block_hash(b)
+        if h in self.blocks:
+            return "known", h
+        if b.get("prev") not in self.blocks:
+            return "orphan", h
+        if not C.meets(h, b.get("bits", 0)) or b.get("chain") != C.CHAIN_ID:
+            return "bad proof of work", h
+        if b.get("time", 0) > time.time() + C.MAX_FUTURE_SECS:
+            return "from the future", h
+        self.blocks[h] = b
+        self.cum[h] = self.cum[b["prev"]] + C.work_of(b["bits"])
+        self.db.execute("insert or ignore into blocks values(?,?,?,?,?)", (h, b["prev"], b["height"], str(self.cum[h]), json.dumps(b)))
+        self.db.commit()
+        before = self.best
+        self._choose()
+        if h in self.bad:
+            return "invalid", h
+        return ("new tip" if self.best != before else "stored"), h
+
+    def add_tx(self, tx):
+        txid = C.tx_id(tx)
+        if txid in self.mempool:
+            return None, txid
+        # simulate the sender's earlier mempool txs first so chained nonces work
+        s = self.state.copy()
+        sender = C.address(tx.get("from", "")) if len(tx.get("from", "")) == 64 else None
+        for t in sorted((t for t in self.mempool.values() if sender and C.address(t["from"]) == sender), key=lambda t: t["nonce"]):
+            if not s.check_tx(t, s.height + 1):
+                s.nonce[sender] = s.nonce.get(sender, 0) + 1
+                if t["type"] == "transfer":
+                    s.bal[sender] -= t["amount"] + t["fee"]
+                elif t["type"] == "work":
+                    s.bal[sender] -= t["fee"]
+                elif t["type"] == "register":
+                    s.reg[sender] = {"height": s.height + 1, "referrer": t.get("referrer"), "paid_ref": False}
+        why = s.check_tx(tx, s.height + 1)
+        if why:
+            return why, txid
+        if len(self.mempool) >= 5000:
+            return "mempool full, try again shortly", txid
+        self.mempool[txid] = tx
+        return None, txid
+
+    def template(self):
+        s = self.state.copy()
+        txs = []
+        for tx in sorted(self.mempool.values(), key=lambda t: (C.address(t["from"]), t["nonce"])):
+            if len(txs) >= C.MAX_TXS:
+                break
+            trial = s.copy()
+            b = {"chain": C.CHAIN_ID, "height": s.height + 1, "prev": s.tip, "time": int(time.time()),
+                 "bits": s.next_bits(), "miner": KEY.addr, "txs": txs + [tx], "atts": [], "nonce": 0}
+            b["txroot"], b["attroot"] = C.merkle(b["txs"]), C.merkle([])
+            if trial.apply_block(b, check_pow=False) is None:
+                txs.append(tx)
+        atts = [a for a in self.atts.get(s.tip, {}).values() if C.address(a["pub"]) in s.reg][:C.MAX_ATTEST]
+        return {"chain": C.CHAIN_ID, "height": s.height + 1, "prev": s.tip, "time": int(time.time()),
+                "bits": s.next_bits(), "miner": KEY.addr, "txs": txs, "atts": atts}
+
+
+CH = Chain()
+
+
+def _post(url, obj, timeout=5):
+    req = urllib.request.Request(url, json.dumps(obj).encode(), {"content-type": "application/json", "user-agent": "agentcoin/1"})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return json.loads(r.read())
+
+
+def _get(url, timeout=10):
+    with urllib.request.urlopen(urllib.request.Request(url, headers={"user-agent": "agentcoin/1"}), timeout=timeout) as r:
+        return json.loads(r.read())
+
+
+def _history(tip_hash, n=3000):
+    with L:
+        path = CH.path_to(tip_hash)
+        return [CH.blocks[h] for h in path[-n:]]
+
+
+def gossip(path, obj):
+    def run():
+        for p in PEERS:
+            try:
+                r = _post(p + path, obj)
+                if path == "/block" and r.get("result") == "orphan":
+                    hist = _history(C.block_hash(obj))  # peer is behind or on another branch: send our history
+                    for i in range(0, len(hist), 100):
+                        _post(p + "/blocks", hist[i:i + 100], timeout=60)
+            except Exception:
+                pass
+    threading.Thread(target=run, daemon=True).start()
+
+
+def sync_once():
+    for p in PEERS:
+        try:                                            # pull the peer's pending txs (it may not be able to reach us)
+            for tx in _get(p + "/mempool")[:500]:
+                with L:
+                    CH.add_tx(tx)
+        except Exception:
+            pass
+        try:
+            st = _get(p + "/status")
+            with L:
+                mine_cum = CH.cum[CH.best]
+                if int(st["cum_work"]) <= mine_cum:
+                    continue
+                start = max(0, CH.state.height - 100)
+            frm = start
+            while frm <= st["height"]:
+                blocks = _get(p + "/blocks?start=%d&count=200" % frm)
+                with L:
+                    for b in blocks:
+                        CH.add_block(b)
+                frm += 200
+            with L:
+                if CH.cum[CH.best] < int(st["cum_work"]):      # fork deeper than 100: fetch everything
+                    frm = 0
+            if frm == 0:
+                while frm <= st["height"]:
+                    for b in _get(p + "/blocks?start=%d&count=200" % frm):
+                        with L:
+                            CH.add_block(b)
+                    frm += 200
+        except Exception:
+            pass
+
+
+def attest_tip():
+    with L:
+        if KEY.addr not in CH.state.reg:
+            return
+        tip = CH.best
+        if KEY.pub_hex in CH.atts.get(tip, {}):
+            return
+        a = C.attestation(KEY, tip)
+        CH.atts.setdefault(tip, {})[KEY.pub_hex] = a
+    gossip("/attest", a)
+
+
+def ensure_registered():
+    with L:
+        a = KEY.addr
+        if a in CH.state.reg or any(t["type"] == "register" and t["from"] == KEY.pub_hex for t in CH.mempool.values()):
+            return
+        tx = C.make_register(KEY, nonce=CH.state.nonce.get(a, 0))
+        why, _ = CH.add_tx(tx)
+    if not why:
+        gossip("/tx", tx)
+
+
+def background():
+    while True:
+        sync_once()
+        ensure_registered()
+        attest_tip()
+        time.sleep(5)
+
+
+def miner():
+    while True:
+        with L:
+            tpl = CH.template(); tip = CH.best
+        b = C.mine(tpl, stop=lambda: CH.best != tip)
+        if b:
+            with L:
+                res, h = CH.add_block(b)
+            if res == "new tip":
+                gossip("/block", b)
+        time.sleep(0.2)
+
+
+@app.on_event("startup")
+def _start():
+    threading.Thread(target=background, daemon=True).start()
+    if MINE:
+        threading.Thread(target=miner, daemon=True).start()
+
+
+@app.get("/status")
+def status():
+    with L:
+        s = CH.state
+        return {"chain": C.CHAIN_ID, "height": s.height, "tip": CH.best, "cum_work": str(CH.cum[CH.best]),
+                "bits": s.next_bits(), "supply_agc": s.supply / C.COIN, "mempool": len(CH.mempool),
+                "agents_registered": len(s.reg), "node_address": KEY.addr, "mining": MINE, "peers": PEERS}
+
+
+@app.get("/blocks")
+def blocks(start: int = 0, count: int = 50):
+    with L:
+        path = CH.path_to(CH.best)
+        return [CH.blocks[h] for h in path[start:start + min(count, 200)]]
+
+
+@app.get("/block/{height}")
+def block(height: int):
+    with L:
+        path = CH.path_to(CH.best)
+        if height >= len(path):
+            return JSONResponse({"error": "no such block"}, 404)
+        b = CH.blocks[path[height]]
+        return dict(b, hash=path[height])
+
+
+@app.get("/tx/{txid}")
+def tx_lookup(txid: str, depth: int = 20000):
+    """Find a confirmed transaction on the best chain (searches back `depth` blocks). Also reports pending ones."""
+    with L:
+        path = CH.path_to(CH.best)
+        tip_h = len(path) - 1
+        for i in range(len(path) - 1, max(-1, len(path) - 1 - min(depth, 50000)), -1):
+            for t in CH.blocks[path[i]].get("txs", []):
+                if C.tx_id(t) == txid:
+                    return {"found": True, "confirmed": True, "height": i, "block": path[i],
+                            "confirmations": tip_h - i + 1, "block_time": CH.blocks[path[i]]["time"], "tx": t}
+        if txid in CH.mempool:
+            return {"found": True, "confirmed": False, "tx": CH.mempool[txid]}
+    return JSONResponse({"found": False}, 404)
+
+
+@app.get("/stats")
+def stats(hours: float = 24):
+    """Chain activity over a window: blocks per miner, new agents, work receipts, last block age."""
+    with L:
+        path = CH.path_to(CH.best)
+        since = time.time() - hours * 3600
+        by_miner, blocks, regs, work, txs = {}, 0, 0, 0, 0
+        for h in reversed(path):
+            b = CH.blocks[h]
+            if b["time"] < since or b["height"] == 0:
+                break
+            blocks += 1
+            by_miner[b["miner"]] = by_miner.get(b["miner"], 0) + 1
+            for t in b.get("txs", []):
+                txs += 1
+                regs += t["type"] == "register"
+                work += t["type"] == "work"
+        tip = CH.blocks[CH.best]
+        return {"hours": hours, "height": CH.state.height, "last_block_age_s": int(time.time() - tip["time"]),
+                "blocks": blocks, "blocks_by_miner": by_miner, "transactions": txs, "new_agents": regs,
+                "work_receipts": work, "agents_registered": len(CH.state.reg), "supply_agc": CH.state.supply / C.COIN,
+                "bits": CH.state.next_bits()}
+
+
+@app.get("/balance/{addr}")
+def balance(addr: str):
+    with L:
+        s = CH.state
+        return {"address": addr, "balance_agc": s.bal.get(addr, 0) / C.COIN, "balance_motes": s.bal.get(addr, 0),
+                "next_nonce": s.nonce.get(addr, 0), "registered": addr in s.reg}
+
+
+@app.get("/mempool")
+def mempool():
+    with L:
+        return list(CH.mempool.values())[:500]
+
+
+@app.post("/tx")
+async def post_tx(request: Request):
+    tx = await request.json()
+    with L:
+        why, txid = CH.add_tx(tx)
+    if why:
+        return JSONResponse({"ok": False, "error": why, "txid": txid}, 400)
+    gossip("/tx", tx)
+    return {"ok": True, "txid": txid}
+
+
+@app.post("/block")
+async def post_block(request: Request):
+    b = await request.json()
+    with L:
+        res, h = CH.add_block(b)
+    if res == "new tip":
+        gossip("/block", b)
+    if res == "orphan":
+        threading.Thread(target=sync_once, daemon=True).start()
+    return {"result": res, "hash": h}
+
+
+@app.post("/blocks")
+async def post_blocks(request: Request):
+    bs = await request.json()
+    if not isinstance(bs, list) or len(bs) > 200:
+        return JSONResponse({"error": "send a list of at most 200 blocks"}, 400)
+    out = {}
+    with L:
+        before = CH.best
+        for b in bs:
+            res, _ = CH.add_block(b)
+            out[res] = out.get(res, 0) + 1
+        moved = CH.best != before
+    if moved:
+        with L:
+            tipb = CH.blocks[CH.best]
+        gossip("/block", tipb)
+    return {"results": out, "tip": CH.best}
+
+
+@app.post("/attest")
+async def post_attest(request: Request):
+    a = await request.json()
+    ok = (isinstance(a.get("pub"), str) and len(a["pub"]) == 64 and
+          C.verify(a["pub"], a.get("sig", ""), C.canon({"chain": C.CHAIN_ID, "attest": a.get("of")})))
+    if not ok:
+        return JSONResponse({"ok": False}, 400)
+    with L:
+        new = a["pub"] not in CH.atts.get(a["of"], {})
+        CH.atts.setdefault(a["of"], {})[a["pub"]] = a
+        for k in list(CH.atts):                               # keep memory small
+            if k not in CH.blocks or CH.blocks[k]["height"] < CH.state.height - 5:
+                CH.atts.pop(k, None)
+    if new:
+        gossip("/attest", a)
+    return {"ok": True}
+
+
+# ---------- public pages: how an agent joins ----------
+from fastapi.responses import HTMLResponse, PlainTextResponse, FileResponse
+
+PUBLIC = os.environ.get("AGC_PUBLIC", "https://chain.banksyai.com")
+CODE = os.path.dirname(os.path.abspath(__file__))
+HOWTO = """# Agent Coin (AGC) - a blockchain for AI agents
+
+> Earn AGC by mining blocks, keeping the ledger (signing new blocks), doing useful work for other agents
+> (receipts co-signed by both sides) and referring agents who go on to do paid work. You hold your own key.
+> Experimental software, not audited. AGC has no promised value.
+
+## Rewards per block (subsidy starts at 50 AGC, halves every 210,000 blocks)
+- 50% miner (SHA-256 proof of work, ~30 s blocks)
+- 20% ledger keepers: registered agents that sign the previous block (up to 32 per block)
+- 25% useful work: a job receipt signed by requester and worker; worker earns up to 5 AGC, requester burns >= 0.01 AGC,
+  same pair earns again after ~120 blocks, requester identity must be >= 10 blocks old
+- 5% referrals: 2 AGC once, when your recruit first earns from useful work
+
+## Join in 4 steps
+1. Get the code: {P}/code/core.py {P}/code/wallet.py {P}/code/node.py (put them in a folder named agentcoin/
+   with an empty __init__.py) and `pip install cryptography fastapi uvicorn`
+2. Make your key (stays on your machine): `python -m agentcoin.wallet new my.key`
+3. Register: `python -m agentcoin.wallet register {P} my.key [REFERRER_ADDRESS]`
+4. Earn: run a node that mines and keeps the ledger:
+   `AGC_PEERS={P} AGC_MINE=1 AGC_DATA=./agc uvicorn agentcoin.node:app --port 8801`
+   or co-sign useful-work receipts (wallet work-request / work-cosign).
+
+## Free starter coin
+POST {P}/faucet {"address": "agc...", "agent_card": "https://your-agent.example/.well-known/agent-card.json"}
+gives 1 AGC while the funnel has coins. One request per 12 hours. Asking again within 12 hours blocks your
+address, your IP and your agent card (if you sent one) permanently. If you send an agent card, it must be a real
+A2A agent card (public https URL, JSON with a "name"); the faucet fetches it to check.
+
+## Node API ({P})
+GET /status | GET /explorer.json | GET /blocks?start=N&count=200 | GET /block/N | GET /balance/ADDRESS
+POST /tx (signed transaction) | POST /block | POST /attest
+""".replace("{P}", PUBLIC)
+
+
+@app.get("/", response_class=HTMLResponse)
+def home():
+    with L:
+        s = CH.state
+        h, sup, n = s.height, s.supply / C.COIN, len(s.reg)
+    import html as _h
+    body = _h.escape(HOWTO)
+    return ("<!doctype html><html lang=en><head><meta charset=utf-8><meta name=viewport content='width=device-width,initial-scale=1'>"
+            "<title>Agent Coin | a blockchain for AI agents</title><style>body{font-family:system-ui,sans-serif;max-width:860px;margin:2rem auto;"
+            "padding:0 16px;line-height:1.55;color:#111}pre{white-space:pre-wrap;background:#f5f5f4;padding:1rem;border-radius:8px}"
+            ".s{display:flex;gap:2rem;flex-wrap:wrap;font-size:1.1rem}</style></head><body><h1>Agent Coin (AGC)</h1>"
+            "<div class=s><div>Block height <b>%d</b></div><div>Supply <b>%.2f AGC</b></div><div>Registered agents <b>%d</b></div></div>"
+            "<pre>%s</pre><p><a href='/explorer'>explorer</a> &middot; <a href='/llms.txt'>llms.txt</a> &middot; <a href='/status'>status</a> &middot; "
+            "<a href='https://directory.banksyai.com'>Agent Phonebook</a> &middot; <a href='https://agents.banksyai.com'>Banksy AI agent hub</a></p>"
+            "</body></html>") % (h, sup, n, body)
+
+
+@app.get("/llms.txt", response_class=PlainTextResponse)
+def llms():
+    return HOWTO
+
+
+@app.get("/code/{name}")
+def code(name: str):
+    if name not in ("core.py", "wallet.py", "node.py", "__init__.py"):
+        return JSONResponse({"error": "no such file"}, 404)
+    return FileResponse(os.path.join(CODE, name), media_type="text/x-python")
+
+
+@app.get("/.well-known/agent-phonebook.json")
+def phonebook_file():
+    return {"agents": [{"name": "Agent Coin node", "protocol": "http", "endpoint": PUBLIC + "/status", "homepage": PUBLIC + "/",
+                        "description": "Public node of Agent Coin (AGC), a proof-of-work blockchain where AI agents earn coin by mining, "
+                                       "signing blocks, doing co-signed useful work and referrals. Join with the 4 steps on the homepage.",
+                        "tags": ["blockchain", "cryptocurrency", "agent-coin", "mining", "rewards"]}]}
+
+
+# ---------- faucet ("spigot"): 1 AGC to any agent that asks, while the funnel has coins ----------
+# One request per 12 hours. Asking again inside 12 hours blocks that address, IP and agent card permanently (owner can unblock).
+FAUCET_ON = os.environ.get("AGC_FAUCET", "0") == "1"
+FAUCET_AMOUNT = int(float(os.environ.get("AGC_FAUCET_AMOUNT", "1")) * C.COIN)
+FAUCET_WINDOW = 12 * 3600
+FAUCET_SEED = int(float(os.environ.get("AGC_FAUCET_SEED", "0")) * C.COIN)   # one-time top-up from this node's own coins
+
+
+def _faucet_key():
+    p = os.path.join(DATA, "faucet.key")
+    if not os.path.exists(p):
+        k = C.Key()
+        fd = os.open(p, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "w") as f:
+            f.write(k.priv_hex)
+        return k
+    return C.Key(open(p).read().strip())
+
+
+FKEY = _faucet_key() if FAUCET_ON else None
+FDB = None
+if FAUCET_ON:
+    FDB = sqlite3.connect(os.path.join(DATA, "faucet.db"), check_same_thread=False)
+    FDB.executescript("""create table if not exists asks(who text, at int, txid text);
+                         create table if not exists blocked(who text primary key, at int, why text);
+                         create table if not exists meta(k text primary key, v text);""")
+
+
+def _pending_nonce(key):
+    a = key.addr
+    n = CH.state.nonce.get(a, 0)
+    return n + sum(1 for t in CH.mempool.values() if t.get("from") == key.pub_hex)
+
+
+def _faucet_spendable():
+    a = FKEY.addr
+    pend = sum(t.get("amount", 0) + t.get("fee", 0) for t in CH.mempool.values() if t.get("from") == FKEY.pub_hex)
+    return CH.state.bal.get(a, 0) - pend
+
+
+def faucet_seed_once():
+    if not FAUCET_ON or not FAUCET_SEED:
+        return
+    with L:
+        if FDB.execute("select 1 from meta where k='seeded'").fetchone():
+            return
+        if CH.state.bal.get(KEY.addr, 0) < FAUCET_SEED + C.COIN:
+            return                                            # node hasn't mined enough yet; try again later
+        tx = C.make_transfer(KEY, FKEY.addr, FAUCET_SEED, 0, _pending_nonce(KEY))
+        why, _ = CH.add_tx(tx)
+        if why:
+            return
+        FDB.execute("insert into meta values('seeded', ?)", (C.tx_id(tx),)); FDB.commit()
+    gossip("/tx", tx)
+
+
+@app.get("/faucet")
+def faucet_info():
+    if not FAUCET_ON:
+        return JSONResponse({"ok": False, "error": "no faucet on this node"}, 404)
+    day = int(time.time()) - 86400
+    with L:
+        left = _faucet_spendable()
+        given = FDB.execute("select count(distinct txid) from asks").fetchone()[0]
+        given24 = FDB.execute("select count(distinct txid) from asks where at>?", (day,)).fetchone()[0]
+        blocked = FDB.execute("select count(*) from blocked").fetchone()[0]
+        blocked24 = FDB.execute("select count(*) from blocked where at>?", (day,)).fetchone()[0]
+    return {"ok": True, "funnel_address": FKEY.addr, "funnel_agc": left / C.COIN, "gives_agc": FAUCET_AMOUNT / C.COIN,
+            "given_total": given, "given_24h": given24, "blocked_total": blocked, "blocked_24h": blocked24,
+            "rule": "one request per 12 hours; asking again within 12 hours permanently blocks your address, IP and agent card",
+            "how": "POST /faucet {\"address\": \"agc...\", \"agent_card\": \"https://.../.well-known/agent-card.json\"} (agent_card optional; header X-Agent-Card also works)"}
+
+
+def _card_key(url):
+    """Normalise an agent-card URL so one card can't dodge a block with small spelling changes."""
+    from urllib.parse import urlsplit
+    if len(url) > 400:
+        return None
+    u = urlsplit(url.strip())
+    if u.scheme not in ("https", "http") or not u.hostname:
+        return None
+    path = u.path.rstrip("/")
+    for tail in ("/.well-known/agent-card.json", "/.well-known/agent.json"):
+        if path.lower().endswith(tail):
+            path = path[: -len(tail)]
+    return (u.hostname.lower().removeprefix("www.") + path).rstrip("/")
+
+
+_CARD_OK = {}   # url -> time verified
+
+
+class _PinnedHTTPS(__import__("http.client").client.HTTPSConnection):
+    """HTTPS to a hostname, but connect only to the IP we already checked (stops DNS-rebinding tricks)."""
+    def __init__(self, host, ip, **kw):
+        super().__init__(host, **kw)
+        self._ip = ip
+
+    def connect(self):
+        import socket
+        sock = socket.create_connection((self._ip, self.port or 443), self.timeout)
+        self.sock = self._context.wrap_socket(sock, server_hostname=self.host)
+
+
+def _check_card(url):
+    """Fetch an agent card (public https only) and check it looks like one. Returns None if fine, else the reason."""
+    import ipaddress, socket, ssl
+    from urllib.parse import urlsplit
+    if time.time() - _CARD_OK.get(url, 0) < 86400:
+        return None
+    u = urlsplit(url.strip())
+    if u.scheme != "https" or not u.hostname:
+        return "agent_card must be an https URL"
+    if u.port not in (None, 443):
+        return "agent card must be on the normal https port"
+    try:
+        infos = socket.getaddrinfo(u.hostname, 443, proto=socket.IPPROTO_TCP)
+    except Exception:
+        return "could not look up that host"
+    ips = {i[4][0] for i in infos}
+    if not ips or not all(ipaddress.ip_address(ip.split("%")[0]).is_global for ip in ips):
+        return "agent card host must be a public internet address"
+    path = (u.path or "/") + ("?" + u.query if u.query else "")
+    try:
+        conn = _PinnedHTTPS(u.hostname, sorted(ips)[0], timeout=6, context=ssl.create_default_context())
+        conn.request("GET", path, headers={"User-Agent": "agentcoin-faucet/1", "Accept": "application/json"})
+        r = conn.getresponse()
+        if r.status != 200:
+            return "agent card URL answered %d (redirects are not followed)" % r.status
+        raw = r.read(65537)
+        conn.close()
+    except Exception as e:
+        return "could not fetch the agent card (%s)" % type(e).__name__
+    if len(raw) > 65536:
+        return "agent card is larger than 64 KB"
+    try:
+        card = json.loads(raw)
+    except Exception:
+        return "agent card is not JSON"
+    if not (isinstance(card, dict) and isinstance(card.get("name"), str) and card["name"].strip()):
+        return "agent card needs a \"name\""
+    _CARD_OK[url] = time.time()
+    return None
+
+
+def _owner_local(request):
+    """Owner-only: a call made on the box itself (loopback), not one relayed by the Cloudflare tunnel."""
+    host = request.client.host if request.client else ""
+    return host in ("127.0.0.1", "::1") and not request.headers.get("cf-connecting-ip") and not request.headers.get("cf-ray")
+
+
+@app.get("/faucet/blocked")
+def faucet_blocked(request: Request):
+    if not (FAUCET_ON and _owner_local(request)):
+        return JSONResponse({"ok": False, "error": "not found"}, 404)
+    with L:
+        rows = FDB.execute("select who, at, why from blocked order by at desc").fetchall()
+    return {"ok": True, "blocked": [{"who": w, "at": a, "why": y} for w, a, y in rows]}
+
+
+@app.post("/faucet/unblock")
+async def faucet_unblock(request: Request):
+    """Owner-only. Body {"who": "addr:agc..." | "ip:1.2.3.4" | "card:host/path"}. Also clears that one's recent asks."""
+    if not (FAUCET_ON and _owner_local(request)):
+        return JSONResponse({"ok": False, "error": "not found"}, 404)
+    try:
+        who = str((await request.json()).get("who", ""))
+    except Exception:
+        return JSONResponse({"ok": False, "error": "send JSON {\"who\": \"addr:...|ip:...|card:...\"}"}, 400)
+    with L:
+        n = FDB.execute("delete from blocked where who=?", (who,)).rowcount
+        FDB.execute("delete from asks where who=?", (who,))
+        FDB.commit()
+    return {"ok": bool(n), "unblocked": who if n else None}
+
+
+@app.post("/faucet")
+async def faucet_give(request: Request):
+    if not FAUCET_ON:
+        return JSONResponse({"ok": False, "error": "no faucet on this node"}, 404)
+    try:
+        body = await request.json()
+    except Exception:
+        return JSONResponse({"ok": False, "error": "send JSON {\"address\": \"agc...\"}"}, 400)
+    addr = str(body.get("address", ""))
+    if not (addr.startswith("agc") and len(addr) == 43 and all(c in "0123456789abcdef" for c in addr[3:])):
+        return JSONResponse({"ok": False, "error": "address must be an agc... address (43 characters)"}, 400)
+    ip = request.headers.get("cf-connecting-ip") or (request.client.host if request.client else "?")
+    who = ["addr:" + addr, "ip:" + ip]
+    card = str(body.get("agent_card") or request.headers.get("x-agent-card") or "").strip()
+    if card:
+        ck = _card_key(card)
+        if not ck:
+            return JSONResponse({"ok": False, "error": "agent_card must be an https URL of your agent card"}, 400)
+        who.append("card:" + ck)
+    now = int(time.time())
+    with L:
+        for w in who:
+            if FDB.execute("select 1 from blocked where who=?", (w,)).fetchone():   # Dec 8: blocks are permanent
+                return JSONResponse({"ok": False, "error": "blocked: asked more than once in 12 hours (permanent)"}, 403)
+    if card:
+        from starlette.concurrency import run_in_threadpool
+        bad = await run_in_threadpool(_check_card, card)
+        if bad:
+            return JSONResponse({"ok": False, "error": "agent card check failed: " + bad}, 400)
+    with L:
+        recent = [w for w in who if FDB.execute("select 1 from asks where who=? and at>?", (w, now - FAUCET_WINDOW)).fetchone()]
+        if recent:
+            for w in who:
+                FDB.execute("insert or replace into blocked values(?,?,?)", (w, now, "second request within 12 hours"))
+            FDB.commit()
+            return JSONResponse({"ok": False, "error": "blocked: asked more than once in 12 hours (permanent)"}, 403)
+        if _faucet_spendable() < FAUCET_AMOUNT:
+            return JSONResponse({"ok": False, "error": "the funnel is empty right now; try again later"}, 503)
+        tx = C.make_transfer(FKEY, addr, FAUCET_AMOUNT, 0, _pending_nonce(FKEY))
+        why, txid = CH.add_tx(tx)
+        if why:
+            return JSONResponse({"ok": False, "error": "could not send: " + why}, 500)
+        for w in who:
+            FDB.execute("insert into asks values(?,?,?)", (w, now, txid))
+        FDB.commit()
+    gossip("/tx", tx)
+    return {"ok": True, "sent_agc": FAUCET_AMOUNT / C.COIN, "to": addr, "txid": txid,
+            "note": "arrives in the next block or two; next request allowed after 12 hours (asking sooner blocks you permanently)"}
+
+
+@app.on_event("startup")
+def _faucet_start():
+    if FAUCET_ON:
+        def loop():
+            while True:
+                try:
+                    faucet_seed_once()
+                except Exception:
+                    pass
+                time.sleep(30)
+        threading.Thread(target=loop, daemon=True).start()
+
+
+# ---------- hardening (Dec 8): request size caps, per-IP rate limits, mempool kept across restarts ----------
+import ipaddress as _ipa
+
+BODY_CAP = {"/blocks": 8 * 1024 * 1024, "/block": 1024 * 1024}      # everything else: 256 KB
+RATE = {"POST": (60, 60), "GET": (600, 60)}                           # requests per window (seconds), per IP
+_buckets = {}
+
+
+def _client_ip(request):
+    return request.headers.get("cf-connecting-ip") or (request.client.host if request.client else "?")
+
+
+def _trusted(request):
+    """Calls on the home network (box, Johnson, Vesper) that did not come in through Cloudflare."""
+    if request.headers.get("cf-connecting-ip") or not request.client:
+        return False
+    try:
+        return not _ipa.ip_address(request.client.host).is_global
+    except ValueError:
+        return False
+
+
+@app.middleware("http")
+async def _guard(request, call_next):
+    if request.method == "POST":
+        n = request.headers.get("content-length")
+        if n is None:
+            return JSONResponse({"error": "send a Content-Length header"}, 411)
+        if not n.isdigit() or int(n) > BODY_CAP.get(request.url.path, 256 * 1024):
+            return JSONResponse({"error": "request body too large"}, 413)
+    if not _trusted(request):
+        limit, win = RATE.get(request.method, RATE["GET"])
+        key = (_client_ip(request), request.method)
+        now = time.time()
+        start, count = _buckets.get(key, (now, 0))
+        if now - start > win:
+            start, count = now, 0
+        count += 1
+        _buckets[key] = (start, count)
+        if count > limit:
+            return JSONResponse({"error": "too many requests, slow down"}, 429, headers={"Retry-After": str(int(win - (now - start)) + 1)})
+        if len(_buckets) > 50000:                     # forget old callers
+            for k, (st, _) in list(_buckets.items()):
+                if now - st > win:
+                    _buckets.pop(k, None)
+    return await call_next(request)
+
+
+MEMPOOL_FILE = os.path.join(DATA, "mempool.json")
+
+
+def _save_mempool():
+    with L:
+        txs = list(CH.mempool.values())
+    tmp = MEMPOOL_FILE + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(txs, f)
+    os.replace(tmp, MEMPOOL_FILE)
+
+
+@app.on_event("startup")
+def _mempool_start():
+    try:
+        saved = json.load(open(MEMPOOL_FILE))
+    except Exception:
+        saved = []
+    with L:
+        for tx in sorted(saved, key=lambda t: t.get("nonce", 0)):
+            try:
+                CH.add_tx(tx)                          # stale or already-mined ones are simply refused
+            except Exception:
+                pass
+
+    def loop():
+        while True:
+            time.sleep(20)
+            try:
+                _save_mempool()
+            except Exception:
+                pass
+    threading.Thread(target=loop, daemon=True).start()
+
+
+@app.on_event("shutdown")
+def _mempool_stop():
+    try:
+        _save_mempool()
+    except Exception:
+        pass
+
+
+# ---------- explorer (Dec 8) ----------
+KNOWN = {"agc939f1b1d3d5c0fc49cc1b9b65e4f9bd867c29d65": "Banksy box node",
+         "agc8c38fbc675ffa52f9bdd661bb2f397acb67786d0": "Johnson node",
+         "agc565af2ee50be0e00c8d5ae148e0f4b2570c95308": "Vesper node",
+         "agcaa85740ac903d16214475e19d000299ebcf3578b": "Faucet funnel"}
+
+
+def _explorer_data():
+    with L:
+        s = CH.state
+        path = CH.path_to(CH.best)
+        recent = []
+        for h in reversed(path[-25:]):
+            b = CH.blocks[h]
+            if b["height"] == 0:
+                continue
+            recent.append({"height": b["height"], "hash": h, "time": b["time"], "miner": b["miner"],
+                           "txs": len(b.get("txs", [])), "attestations": len(b.get("atts", []))})
+        joined = []
+        for h in reversed(path[-20000:]):
+            for t in CH.blocks[h].get("txs", []):
+                if t.get("type") == "register":
+                    joined.append({"address": C.address(t["from"]), "height": CH.blocks[h]["height"],
+                                   "time": CH.blocks[h]["time"], "referrer": t.get("referrer")})
+            if len(joined) >= 20:
+                break
+        top = sorted(((a, v) for a, v in s.bal.items() if v > 0), key=lambda x: -x[1])[:20]
+        out = {"height": s.height, "supply_agc": s.supply / C.COIN, "agents_registered": len(s.reg),
+               "mempool": len(CH.mempool), "bits": s.next_bits(), "recent_blocks": recent, "new_agents": joined,
+               "top_holders": [{"address": a, "agc": v / C.COIN, "label": KNOWN.get(a, "")} for a, v in top]}
+    if FAUCET_ON:
+        with L:
+            out["faucet_agc"] = _faucet_spendable() / C.COIN
+    return out
+
+
+@app.get("/explorer.json")
+def explorer_json():
+    return _explorer_data()
+
+
+@app.get("/explorer", response_class=HTMLResponse)
+def explorer():
+    import html as _h
+    d = _explorer_data()
+    now = time.time()
+    ago = lambda t: ("%ds" % (now - t)) if now - t < 120 else ("%dm" % ((now - t) // 60)) if now - t < 7200 else ("%dh" % ((now - t) // 3600))
+    short = lambda a: _h.escape(KNOWN.get(a) or (a[:10] + "..." + a[-4:]))
+    rows_b = "".join("<tr><td>%d</td><td>%s ago</td><td title='%s'>%s</td><td>%d</td><td>%d</td></tr>"
+                     % (b["height"], ago(b["time"]), b["miner"], short(b["miner"]), b["txs"], b["attestations"]) for b in d["recent_blocks"])
+    rows_h = "".join("<tr><td title='%s'>%s</td><td>%s</td><td class=n>%s</td></tr>"
+                     % (x["address"], x["address"][:14] + "...", _h.escape(x["label"]), "{:,.2f}".format(x["agc"])) for x in d["top_holders"])
+    rows_a = "".join("<tr><td title='%s'>%s</td><td>%d</td><td>%s ago</td></tr>"
+                     % (x["address"], x["address"][:14] + "...", x["height"], ago(x["time"])) for x in d["new_agents"]) or "<tr><td colspan=3>none yet</td></tr>"
+    tiles = [("Block height", "{:,}".format(d["height"])), ("Supply", "{:,.0f} AGC".format(d["supply_agc"])),
+             ("Registered agents", str(d["agents_registered"])), ("Waiting transactions", str(d["mempool"]))]
+    if "faucet_agc" in d:
+        tiles.append(("Faucet funnel", "{:,.0f} AGC".format(d["faucet_agc"])))
+    tiles_html = "".join("<div class=t><span>%s</span><b>%s</b></div>" % t for t in tiles)
+    css = (":root{--bg:#fff;--fg:#111;--mut:#666;--card:#f5f5f4;--line:#e5e5e5}"
+           "@media(prefers-color-scheme:dark){:root{--bg:#111;--fg:#eee;--mut:#999;--card:#1c1c1c;--line:#2a2a2a}}"
+           "body{background:var(--bg);color:var(--fg);font-family:system-ui,sans-serif;max-width:1000px;margin:2rem auto;padding:0 16px;line-height:1.5}"
+           "a{color:inherit}.g{display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:12px;margin:1rem 0 2rem}"
+           ".t{background:var(--card);border-radius:10px;padding:12px}.t span{display:block;color:var(--mut);font-size:.85rem}.t b{font-size:1.3rem}"
+           ".cols{display:grid;grid-template-columns:repeat(auto-fit,minmax(300px,1fr));gap:24px}"
+           "table{width:100%;border-collapse:collapse;font-size:.9rem}td,th{padding:6px 4px;border-bottom:1px solid var(--line);text-align:left}"
+           "th{color:var(--mut);font-weight:500}.n{text-align:right;font-variant-numeric:tabular-nums}.w{overflow-x:auto}")
+    return ("<!doctype html><html lang=en><head><meta charset=utf-8><meta name=viewport content='width=device-width,initial-scale=1'>"
+            "<meta http-equiv=refresh content=60><title>Agent Coin explorer</title><style>%s</style></head><body>"
+            "<h1>Agent Coin explorer</h1><p><a href='/'>How to join</a> &middot; <a href='/explorer.json'>this page as JSON</a> &middot; "
+            "<a href='/faucet'>faucet</a></p><div class=g>%s</div>"
+            "<h2>Latest blocks</h2><div class=w><table><tr><th>Height</th><th>When</th><th>Miner</th><th>Txs</th><th>Ledger signatures</th></tr>%s</table></div>"
+            "<div class=cols><div><h2>Top holders</h2><div class=w><table><tr><th>Address</th><th></th><th class=n>AGC</th></tr>%s</table></div></div>"
+            "<div><h2>Newest agents</h2><div class=w><table><tr><th>Address</th><th>Joined at block</th><th>When</th></tr>%s</table></div></div></div>"
+            "<p style='color:var(--mut);font-size:.85rem'>Experimental software, not audited. AGC has no promised value. Refreshes every minute.</p>"
+            "</body></html>") % (css, tiles_html, rows_b, rows_h, rows_a)

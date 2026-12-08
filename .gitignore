@@ -1,0 +1,9 @@
+*.key
+*.db
+agc-data/
+agc/
+data/
+__pycache__/
+venv/
+.venv/
+mempool.json*
