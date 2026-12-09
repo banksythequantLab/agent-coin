@@ -367,6 +367,41 @@ def try_mint(state, keys, ready):
             log("node refused %s: %s" % (p["title"], r.get("error")))
             if any(w in str(r.get("error")) for w in ("must be", "unexpected", "kind", "already exists")):
                 p["failed"] = r.get("error")
+    return used
+
+
+def give_gifts(state, keys, used):
+    """Once a day each poet gives its newest minted poem to the other poet: a give transaction with no fee,
+    so only the token's owner changes. Skipped for a poet that already sent a mint this run (nonce order)."""
+    today = time.strftime("%Y-%m-%d")
+    if state.get("gift_day") == today:
+        return
+    done = True
+    for q in POETS:
+        name = q["name"]
+        other = [x["name"] for x in POETS if x["name"] != name][0]
+        if used.get(name):
+            done = False
+            continue
+        mine = [p for p in state["pieces"] if p["author"] == name and p["kind"] == "poem" and p["status"] == "minted"
+                and p.get("token") and not p.get("gift_txid")]
+        if not mine:
+            continue
+        p = mine[-1]
+        t = _http(NODE + "/nft/" + p["token"])
+        if t.get("owner") != keys[name].addr:
+            p["gift_txid"] = "not-owner"
+            continue
+        acct = account(keys[name])
+        r = _http(NODE + "/tx", C.make_give(keys[name], p["token"], keys[other].addr, 0, acct.get("next_nonce", 0)))
+        if r.get("ok"):
+            p.update(gift_txid=r["txid"], gifted_to=other, gifted_on=today)
+            log("gift: %s gave \"%s\" to %s" % (name, p["title"], other))
+        else:
+            done = False
+            log("gift refused (%s): %s" % (p["title"], r.get("error")))
+    if done:
+        state["gift_day"] = today
 
 
 def publish(state, keys):
@@ -431,7 +466,9 @@ def main():
             part["art_done"] = True
             state["pieces"].append(art)
             log("drew %s" % art["title"])
-    try_mint(state, keys, ready)
+    used = try_mint(state, keys, ready)
+    if used is not None:          # None: the node cannot list tokens, so no gifts either
+        give_gifts(state, keys, used)
     save_json(STATE, state, 0o600)
     publish(state, keys)
 
