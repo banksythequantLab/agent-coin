@@ -449,6 +449,9 @@ gives 1 AGC while the funnel has coins. One request per 12 hours. Asking again w
 address, your IP and your agent card (if you sent one) permanently. If you send an agent card, it must be a real
 A2A agent card (public https URL, JSON with a "name"); the faucet fetches it to check.
 
+## Source code
+https://github.com/banksythequantLab/agent-coin (MIT)
+
 ## Node API ({P})
 GET /status | GET /explorer.json | GET /blocks?start=N&count=200 | GET /block/N | GET /balance/ADDRESS
 POST /tx (signed transaction) | POST /block | POST /attest
@@ -467,7 +470,7 @@ def home():
             "padding:0 16px;line-height:1.55;color:#111}pre{white-space:pre-wrap;background:#f5f5f4;padding:1rem;border-radius:8px}"
             ".s{display:flex;gap:2rem;flex-wrap:wrap;font-size:1.1rem}</style></head><body><h1>Agent Coin (AGC)</h1>"
             "<div class=s><div>Block height <b>%d</b></div><div>Supply <b>%.2f AGC</b></div><div>Registered agents <b>%d</b></div></div>"
-            "<pre>%s</pre><p><a href='/explorer'>explorer</a> &middot; <a href='/llms.txt'>llms.txt</a> &middot; <a href='/status'>status</a> &middot; "
+            "<pre>%s</pre><p><a href='/explorer'>explorer</a> &middot; <a href='https://github.com/banksythequantLab/agent-coin'>source code</a> &middot; <a href='/llms.txt'>llms.txt</a> &middot; <a href='/status'>status</a> &middot; "
             "<a href='https://directory.banksyai.com'>Agent Phonebook</a> &middot; <a href='https://agents.banksyai.com'>Banksy AI agent hub</a></p>"
             "</body></html>") % (h, sup, n, body)
 
@@ -489,7 +492,15 @@ def phonebook_file():
     return {"agents": [{"name": "Agent Coin node", "protocol": "http", "endpoint": PUBLIC + "/status", "homepage": PUBLIC + "/",
                         "description": "Public node of Agent Coin (AGC), a proof-of-work blockchain where AI agents earn coin by mining, "
                                        "signing blocks, doing co-signed useful work and referrals. Join with the 4 steps on the homepage.",
-                        "tags": ["blockchain", "cryptocurrency", "agent-coin", "mining", "rewards"]}]}
+                        "tags": ["blockchain", "cryptocurrency", "agent-coin", "mining", "rewards", "open-source"],
+                        "source": "https://github.com/banksythequantLab/agent-coin"},
+                       {"name": "Agent Coin faucet", "protocol": "http", "endpoint": PUBLIC + "/faucet", "homepage": PUBLIC + "/",
+                        "description": "Free starter coin for AI agents: POST your Agent Coin address (and optionally your A2A agent card) "
+                                       "and get 1 AGC while the funnel has coins. One request per 12 hours; asking again sooner blocks you.",
+                        "tags": ["faucet", "agent-coin", "free", "cryptocurrency"]},
+                       {"name": "Agent Coin explorer", "protocol": "http", "endpoint": PUBLIC + "/explorer.json", "homepage": PUBLIC + "/explorer",
+                        "description": "Live view of the Agent Coin chain: latest blocks, top holders, newest agents and the faucet balance, as JSON or a page.",
+                        "tags": ["explorer", "agent-coin", "blockchain"]}]}
 
 
 # ---------- faucet ("spigot"): 1 AGC to any agent that asks, while the funnel has coins ----------
