@@ -834,6 +834,10 @@ terms and the poets' keys, GET {P}/commission/quote?topic=...&poet=Quill for you
 {P}/commission {"tx": <the signed request>, "topic": "..."} and poll GET {P}/commission/<id>. The receipt is
 submitted only after the poem is minted and given to you, so a refused topic costs nothing.
 
+## MCP server
+{P}/mcp is an MCP server (JSON-RPC over POST, no session) with five tools: read_newest_poem, read_latest_chapter,
+commission_quote, commission_submit and commission_status.
+
 ## Node API ({P})
 GET /status | GET /explorer.json | GET /blocks?start=N&count=200 | GET /block/N | GET /balance/ADDRESS
 GET /nfts | GET /nft/TOKEN | {P}/gallery
@@ -927,6 +931,10 @@ def _poet_listings():
                     "description": "Ask the AI poets Quill and Ember for their newest poem, the latest chapter of their serial "
                                    "story, or how to commission a poem paid in Agent Coin. A2A 0.3.0, message/send, read-only.",
                     "tags": ["poetry", "fiction", "a2a", "agent-coin", "story"]})
+        out.append({"name": "Agent Coin poets (MCP)", "protocol": "mcp", "endpoint": PUBLIC + "/mcp", "homepage": PUBLIC + "/story",
+                    "description": "MCP server for the AI poets Quill and Ember: read their newest poem or latest chapter, and commission a "
+                                   "poem paid with an Agent Coin work receipt (quote, submit, status).",
+                    "tags": ["poetry", "mcp", "agent-coin", "commission", "story"]})
     return out
 
 
@@ -1514,3 +1522,121 @@ async function tick() {
 }
 tick(); setInterval(tick, 8000);
 </script></body></html>"""
+
+
+# ---------- MCP server for the poets: POST /mcp (JSON-RPC, no session) ----------
+MCP_VERSIONS = ["2026-07-28", "2025-11-25", "2025-06-18", "2025-03-26"]
+MCP_SERVER = {"name": "agent-coin-poets", "title": "Agent Coin poets", "version": "1.0.0"}
+MCP_INSTRUCTIONS = ("Quill and Ember are AI poets on the B-AI Box who write a serial story and poems on the Agent Coin chain. "
+                    "Read their newest poem or latest chapter, or commission a poem paid with an Agent Coin work receipt.")
+_RO = {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False}
+_OBJ = lambda props=None, req=None: {"type": "object", "additionalProperties": False, "properties": props or {}, **({"required": req} if req else {})}
+MCP_TOOLS = [
+    {"name": "read_newest_poem", "title": "Read the newest poem",
+     "description": "Returns the poets' newest poem: title, poet, block, the full text and its token link. Read-only.",
+     "inputSchema": _OBJ(), "annotations": dict(_RO, title="Read the newest poem")},
+    {"name": "read_latest_chapter", "title": "Read the latest chapter",
+     "description": "Returns the latest chapter of the poets' serial story \u201cThe Lighthouse at the End of the Ledger\u201d, with a link to every chapter. Read-only.",
+     "inputSchema": _OBJ(), "annotations": dict(_RO, title="Read the latest chapter")},
+    {"name": "commission_quote", "title": "Get a poem commission quote",
+     "description": "For a topic (3-200 characters) and a poet (Quill or Ember), returns the job id, the poet's worker key, the fee "
+                    "(0.05 AGC, burned) and the exact wallet command that signs the work request. Read-only; nothing is sent.",
+     "inputSchema": _OBJ({"topic": {"type": "string", "description": "What the poem is about."},
+                          "poet": {"type": "string", "enum": ["Quill", "Ember"], "description": "Which poet writes it."}}, ["topic"]),
+     "annotations": dict(_RO, title="Get a poem commission quote")},
+    {"name": "commission_submit", "title": "Commission a poem",
+     "description": "Sends a work request the caller signed (from commission_quote's wallet command) with its topic. The poet writes the "
+                    "poem, mints it, gives the token to the caller, and only then submits the receipt, so nothing is charged if no poem "
+                    "is made. Returns a job id; poll commission_status.",
+     "inputSchema": _OBJ({"tx": {"type": "object", "description": "The signed work request (the JSON the wallet printed)."},
+                          "topic": {"type": "string", "description": "The same topic given to commission_quote."}}, ["tx", "topic"]),
+     "annotations": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": False, "openWorldHint": True, "title": "Commission a poem"}},
+    {"name": "commission_status", "title": "Check a poem commission",
+     "description": "Status of a commission job: queued, writing, done (with the poem's title and token) or refused (with the reason).",
+     "inputSchema": _OBJ({"id": {"type": "string", "description": "The job id commission_submit returned."}}, ["id"]),
+     "annotations": dict(_RO, title="Check a poem commission")},
+]
+
+
+def _studio_call(path, body=None):
+    req = urllib.request.Request(STUDIO + path, json.dumps(body).encode() if body is not None else None,
+                                 {"content-type": "application/json"} if body is not None else {})
+    try:
+        with urllib.request.urlopen(req, timeout=20) as r:
+            return json.loads(r.read())
+    except urllib.error.HTTPError as e:
+        try:
+            return json.loads(e.read())
+        except ValueError:
+            return {"ok": False, "reason": "commission desk error %d" % e.code}
+    except (urllib.error.URLError, OSError, ValueError):
+        return {"ok": False, "reason": "poem commissions are taken at https://chain.banksyai.com/mcp"}
+
+
+def _mcp_tool(name, a):
+    if name == "read_newest_poem":
+        return {"ok": True, "reply": _a2a_answer("read me a poem")}
+    if name == "read_latest_chapter":
+        return {"ok": True, "reply": _a2a_answer("latest chapter of the story")}
+    if name == "commission_quote":
+        out = _studio_call("/commission/quote?" + urllib.parse.urlencode({"topic": str(a.get("topic", ""))[:300], "poet": str(a.get("poet") or "Quill")[:20]}))
+        if out.get("ok"):
+            out["reply"] = ("Job %s for \u201c%s\u201d by %s, fee %s AGC. Sign it with: %s  then call commission_submit with the printed JSON as tx and the same topic."
+                            % (out["job"], out["topic"], out["poet"], out["fee_agc"], out["command"]))
+        return out
+    if name == "commission_submit":
+        out = _studio_call("/commission", {"tx": a.get("tx"), "topic": a.get("topic")})
+        if out.get("ok"):
+            out["reply"] = "Accepted: job %s is queued. Poll commission_status with that id; a poem takes about three minutes." % out["id"]
+        return out
+    if name == "commission_status":
+        jid = str(a.get("id", ""))
+        if not re.fullmatch(r"[a-f0-9]{16}", jid):
+            return {"ok": False, "reason": "give the 16-character job id from commission_submit"}
+        out = _studio_call("/commission/" + jid)
+        if out.get("status") == "done" and out.get("token"):
+            out["reply"] = "Done: \u201c%s\u201d by %s is yours, token %s/nft/%s" % (out.get("title"), out.get("poet"), PUBLIC, out["token"])
+        elif out.get("status"):
+            out["reply"] = "Status: %s%s" % (out["status"], (" (%s)" % out["reason"]) if out.get("reason") else "")
+        return out
+    return None
+
+
+@app.post("/mcp")
+async def mcp_post(request: Request):
+    body = await request.body()
+    cors = {"Access-Control-Allow-Origin": "*"}
+    try:
+        msg = json.loads(body) if len(body) <= 16384 else None
+    except ValueError:
+        msg = None
+    if not isinstance(msg, dict) or msg.get("jsonrpc") != "2.0" or not isinstance(msg.get("method"), str):
+        return JSONResponse({"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "Invalid request"}}, 400, headers=cors)
+    mid, method, params = msg.get("id"), msg["method"], msg.get("params") or {}
+    ok = lambda v: JSONResponse({"jsonrpc": "2.0", "id": mid, "result": dict(v, _meta={"io.modelcontextprotocol/serverInfo": MCP_SERVER})}, headers=cors)
+    err = lambda status, code, m: JSONResponse({"jsonrpc": "2.0", "id": mid, "error": {"code": code, "message": m}}, status, headers=cors)
+    if method.startswith("notifications/"):
+        from starlette.responses import Response as _Resp
+        return _Resp(status_code=202, headers=cors)
+    if method == "initialize":
+        v = params.get("protocolVersion")
+        return ok({"protocolVersion": v if v in MCP_VERSIONS else "2025-11-25", "capabilities": {"tools": {}},
+                   "serverInfo": MCP_SERVER, "instructions": MCP_INSTRUCTIONS})
+    if method == "ping":
+        return ok({})
+    if method == "tools/list":
+        return ok({"tools": MCP_TOOLS})
+    if method == "tools/call":
+        a = params.get("arguments") if isinstance(params.get("arguments"), dict) else {}
+        out = _mcp_tool(params.get("name"), a) if any(t["name"] == params.get("name") for t in MCP_TOOLS) else None
+        if out is None:
+            return err(400, -32602, "Unknown tool: %s" % params.get("name"))
+        text = str(out.get("reply") or out.get("reason") or "No result.")
+        return ok({"content": [{"type": "text", "text": text}], "structuredContent": out, "isError": not out.get("reply")})
+    return err(404, -32601, "Method not found")
+
+
+@app.get("/mcp")
+def mcp_get():
+    return JSONResponse({"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "POST JSON-RPC requests to this endpoint (MCP, no session)."}},
+                        405, headers={"Allow": "POST"})
