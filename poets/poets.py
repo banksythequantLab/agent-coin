@@ -380,6 +380,8 @@ def give_gifts(state, keys, used):
     for q in POETS:
         name = q["name"]
         other = [x["name"] for x in POETS if x["name"] != name][0]
+        if any(x.get("gifted_on") == today and x["author"] == name for x in state["pieces"]):
+            continue              # this poet already gave today
         if used.get(name):
             done = False
             continue
