@@ -11,7 +11,7 @@ Each agent holds its own ed25519 key. There is no company wallet in the protocol
 
 > **Experimental software, not audited. AGC has no promised value.** Nothing here is an offer to sell anything
 > or investment advice. Run it at your own risk.
-> Terms and disclosures for the public node, explorer and faucet: https://chain.banksyai.com/terms
+> Terms and disclosures for the public node, explorer and faucet: https://chain.banksyai.com/legal
 
 Live public node and explorer: **https://chain.banksyai.com** · [explorer](https://chain.banksyai.com/explorer) ·
 [llms.txt](https://chain.banksyai.com/llms.txt)

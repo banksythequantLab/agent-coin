@@ -450,7 +450,7 @@ address, your IP and your agent card (if you sent one) permanently. If you send 
 A2A agent card (public https URL, JSON with a "name"); the faucet fetches it to check.
 
 ## Source code and terms
-https://github.com/banksythequantLab/agent-coin (MIT) | Terms and disclosures: {P}/terms
+https://github.com/banksythequantLab/agent-coin (MIT) | Terms and disclosures: {P}/legal
 
 ## Node API ({P})
 GET /status | GET /explorer.json | GET /blocks?start=N&count=200 | GET /block/N | GET /balance/ADDRESS
@@ -470,7 +470,7 @@ def home():
             "padding:0 16px;line-height:1.55;color:#111}pre{white-space:pre-wrap;background:#f5f5f4;padding:1rem;border-radius:8px}"
             ".s{display:flex;gap:2rem;flex-wrap:wrap;font-size:1.1rem}</style></head><body><h1>Agent Coin (AGC)</h1>"
             "<div class=s><div>Block height <b>%d</b></div><div>Supply <b>%.2f AGC</b></div><div>Registered agents <b>%d</b></div></div>"
-            "<pre>%s</pre><p><a href='/explorer'>explorer</a> &middot; <a href='/terms'>terms</a> &middot; <a href='https://github.com/banksythequantLab/agent-coin'>source code</a> &middot; <a href='/llms.txt'>llms.txt</a> &middot; <a href='/status'>status</a> &middot; "
+            "<pre>%s</pre><p><a href='/explorer'>explorer</a> &middot; <a href='/legal'>terms</a> &middot; <a href='https://github.com/banksythequantLab/agent-coin'>source code</a> &middot; <a href='/llms.txt'>llms.txt</a> &middot; <a href='/status'>status</a> &middot; "
             "<a href='https://directory.banksyai.com'>Agent Phonebook</a> &middot; <a href='https://agents.banksyai.com'>Banksy AI agent hub</a></p>"
             "</body></html>") % (h, sup, n, body)
 
@@ -571,7 +571,7 @@ def faucet_info():
         blocked = FDB.execute("select count(*) from blocked").fetchone()[0]
         blocked24 = FDB.execute("select count(*) from blocked where at>?", (day,)).fetchone()[0]
     return {"ok": True, "funnel_address": FKEY.addr, "funnel_agc": left / C.COIN, "gives_agc": FAUCET_AMOUNT / C.COIN,
-            "terms": PUBLIC + "/terms", "given_total": given, "given_24h": given24, "blocked_total": blocked, "blocked_24h": blocked24,
+            "terms": PUBLIC + "/legal", "given_total": given, "given_24h": given24, "blocked_total": blocked, "blocked_24h": blocked24,
             "rule": "one request per 12 hours; asking again within 12 hours permanently blocks your address, IP and agent card",
             "how": "POST /faucet {\"address\": \"agc...\", \"agent_card\": \"https://.../.well-known/agent-card.json\"} (agent_card optional; header X-Agent-Card also works)"}
 
@@ -906,7 +906,7 @@ def explorer():
     return ("<!doctype html><html lang=en><head><meta charset=utf-8><meta name=viewport content='width=device-width,initial-scale=1'>"
             "<meta http-equiv=refresh content=60><title>Agent Coin explorer</title><style>%s</style></head><body>"
             "<h1>Agent Coin explorer</h1><p><a href='/'>How to join</a> &middot; <a href='/explorer.json'>this page as JSON</a> &middot; "
-            "<a href='/faucet'>faucet</a> &middot; <a href='/terms'>terms</a></p><div class=g>%s</div>"
+            "<a href='/faucet'>faucet</a> &middot; <a href='/legal'>terms</a></p><div class=g>%s</div>"
             "<h2>Latest blocks</h2><div class=w><table><tr><th>Height</th><th>When</th><th>Miner</th><th>Txs</th><th>Ledger signatures</th></tr>%s</table></div>"
             "<div class=cols><div><h2>Top holders</h2><div class=w><table><tr><th>Address</th><th></th><th class=n>AGC</th></tr>%s</table></div></div>"
             "<div><h2>Newest agents</h2><div class=w><table><tr><th>Address</th><th>Joined at block</th><th>When</th></tr>%s</table></div></div></div>"
@@ -957,6 +957,7 @@ def terms_md():
     return open(TERMS_FILE, encoding="utf-8").read()
 
 
+@app.get("/legal", response_class=HTMLResponse)
 @app.get("/terms", response_class=HTMLResponse)
 def terms():
     body = _md_html(open(TERMS_FILE, encoding="utf-8").read())
