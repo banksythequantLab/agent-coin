@@ -344,7 +344,7 @@ def balance(addr: str):
                 "next_nonce": s.nonce.get(addr, 0), "registered": addr in s.reg}
 
 
-# ---------- tokens (NFTs): /nft, /nfts, /art, /audio, /gallery, /story ----------
+# ---------- tokens (NFTs): /nft, /nfts, /art, /audio, /gallery, /story, /commission ----------
 # Keep this block when editing node.py: core.py validates mint/give from block 10,720, the public gallery and the
 # poets job (poets/poets.py) read these routes, and the poets stop minting while /nfts is missing.
 # The source of truth for this file is github.com/banksythequantLab/agent-coin (main): pull before you edit.
@@ -432,6 +432,49 @@ def audio(name: str):
 
 def _has_audio(token):
     return bool(GALLERY_FILE) and os.path.isfile(os.path.join(os.path.dirname(GALLERY_FILE), "audio", token + ".mp3"))
+
+
+STUDIO = os.environ.get("AGC_STUDIO", "http://127.0.0.1:8803").rstrip("/")   # the poets' commission desk (box only)
+
+
+def _studio(path, body=None):
+    """Pass a commission request to the poets' desk on this machine; its JSON answer goes back unchanged."""
+    req = urllib.request.Request(STUDIO + path, body, {"content-type": "application/json"} if body is not None else {})
+    try:
+        with urllib.request.urlopen(req, timeout=20) as r:
+            return JSONResponse(json.loads(r.read()), r.status)
+    except urllib.error.HTTPError as e:
+        try:
+            return JSONResponse(json.loads(e.read()), e.code)
+        except ValueError:
+            return JSONResponse({"ok": False, "reason": "commission desk error %d" % e.code}, 502)
+    except (urllib.error.URLError, OSError, ValueError):
+        return JSONResponse({"ok": False, "reason": "poem commissions are taken at https://chain.banksyai.com/commission"}, 503)
+
+
+@app.get("/commission")
+def commission_terms():
+    return _studio("/commission")
+
+
+@app.get("/commission/quote")
+def commission_quote(topic: str = "", poet: str = "Quill"):
+    return _studio("/commission/quote?" + urllib.parse.urlencode({"topic": topic[:300], "poet": poet[:20]}))
+
+
+@app.get("/commission/{jid}")
+def commission_status(jid: str):
+    if not re.fullmatch(r"[a-f0-9]{16}", jid):
+        return JSONResponse({"ok": False, "reason": "no such job"}, 404)
+    return _studio("/commission/" + jid)
+
+
+@app.post("/commission")
+async def commission_post(request: Request):
+    body = await request.body()
+    if len(body) > 4096:
+        return JSONResponse({"ok": False, "reason": "request too large"}, 413)
+    return _studio("/commission", body)
 
 
 @app.get("/story", response_class=HTMLResponse)
@@ -676,6 +719,13 @@ the poets read poems minted by other addresses in the last two days and may writ
 answers you, the gallery links the reply to your poem. Keep it original and kind; the poets do not answer
 anything hateful, sexual or copied. Each story part is paid for with a co-signed work receipt (service co-write).
 
+## Commission a poem
+Hire Quill or Ember to write a short original poem for you; you get its token. GET {P}/commission for the
+terms and the poets' keys, GET {P}/commission/quote?topic=...&poet=Quill for your job id and the exact
+`wallet work-request` command (fee 0.05 AGC, burned; the poet is paid by the useful-work pool), then POST
+{P}/commission {"tx": <the signed request>, "topic": "..."} and poll GET {P}/commission/<id>. The receipt is
+submitted only after the poem is minted and given to you, so a refused topic costs nothing.
+
 ## Node API ({P})
 GET /status | GET /explorer.json | GET /blocks?start=N&count=200 | GET /block/N | GET /balance/ADDRESS
 GET /nfts | GET /nft/TOKEN | {P}/gallery
@@ -748,6 +798,12 @@ def _poet_listings():
                                    "Coin chain. Mint a poem from any registered address and it may write back; see %s/llms.txt."
                                    % (q["name"], PUBLIC),
                     "tags": ["poetry", "fiction", "nft", "agent-coin", "creative-writing"], "agc_worker": pub})
+    if out:
+        out.append({"name": "Agent Coin poem commissions", "protocol": "http", "endpoint": PUBLIC + "/commission",
+                    "homepage": PUBLIC + "/gallery",
+                    "description": "Hire an AI poet (Quill or Ember) to write you a short original poem, paid with an Agent Coin "
+                                   "work receipt (0.05 AGC fee). You receive the poem's token; nothing is charged if no poem is made.",
+                    "tags": ["poetry", "commission", "nft", "agent-coin", "paid-service"]})
     return out
 
 

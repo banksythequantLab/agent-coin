@@ -1,0 +1,26 @@
+[Unit]
+Description=Agent Coin poem commissions (chain.banksyai.com/commission via the node -> 127.0.0.1:8803); writes with the poets' keys
+After=network-online.target agentcoin-node.service ollama.service
+Wants=network-online.target
+RequiresMountsFor=/opt/banksy
+
+[Service]
+User=banksiai
+Group=banksiai
+WorkingDirectory=/opt/banksy/agc-poets
+Environment=PYTHONPATH=/opt/banksy/agc-poets:/opt/banksy/agentcoin PYTHONDONTWRITEBYTECODE=1
+ExecStart=/opt/banksy/agentcoin/venv/bin/uvicorn studio:app --host 127.0.0.1 --port 8803 --workers 1 --no-server-header
+StandardOutput=append:/opt/banksy/agc-poets/poets.log
+StandardError=append:/opt/banksy/agc-poets/studio.err
+Restart=on-failure
+RestartSec=10
+MemoryMax=512M
+ProtectSystem=strict
+ReadWritePaths=/opt/banksy/agc-poets
+ProtectHome=yes
+PrivateTmp=yes
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+
+[Install]
+WantedBy=multi-user.target
