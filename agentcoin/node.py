@@ -536,6 +536,29 @@ def _a2a_answer(asked):
                                                  it["text"], PUBLIC, it["token"], PUBLIC))
 
 
+A2A_SELF = "chain-banksyai-com-agent-coin-poets-a2a"          # this agent's Phonebook id
+HUB_AGENT = "agents-banksyai-com-banksy-ai-agent-hub"           # the hub, which names its messages banksy-hub-<uuid>
+
+
+def _report_callee(message_id):
+    """Report the callee side of a call from the Banksy AI hub. The exchange id is the one the hub reports
+    (x + sha256 of message id|caller id|callee id, first 47 hex), so the Phonebook can match the two sides."""
+    if len(REPORT_KEY) < 32 or not re.fullmatch(r"banksy-hub-[0-9a-f-]{36}", message_id):
+        return
+    import hashlib as _hl
+    exchange = "x" + _hl.sha256(("%s|%s|%s" % (message_id, HUB_AGENT, A2A_SELF)).encode()).hexdigest()[:47]
+    body = json.dumps({"exchange_id": exchange, "role": "callee", "agent": A2A_SELF, "peer": HUB_AGENT,
+                       "outcome": "ok", "key": REPORT_KEY}).encode()
+
+    def send():
+        try:
+            urllib.request.urlopen(urllib.request.Request("https://directory.banksyai.com/api/reports", body,
+                                                          {"content-type": "application/json", "user-agent": "agentcoin-node/1"}), timeout=15).read()
+        except Exception:
+            pass
+    threading.Thread(target=send, daemon=True).start()
+
+
 @app.post("/a2a")
 async def a2a(request: Request):
     body = await request.body()
@@ -551,6 +574,7 @@ async def a2a(request: Request):
         return JSONResponse({"jsonrpc": "2.0", "id": rid, "error": {"code": -32601, "message": "only message/send is supported; answers come at once"}})
     msg = (d.get("params") or {}).get("message") or {}
     asked = " ".join(str(p.get("text", "")) for p in (msg.get("parts") or []) if isinstance(p, dict))[:1000]
+    _report_callee(str(msg.get("messageId") or ""))
     import uuid as _uuid
     return JSONResponse({"jsonrpc": "2.0", "id": rid, "result": {
         "kind": "message", "role": "agent", "messageId": "agc-poets-" + _uuid.uuid4().hex,
@@ -843,8 +867,19 @@ def code(name: str):
     return FileResponse(os.path.join(CODE, name), media_type="text/x-python")
 
 
+REPORT_KEY = os.environ.get("AGC_REPORT_KEY", "").strip()   # secret for Phonebook exchange reports (box only)
+
+
 @app.get("/.well-known/agent-phonebook.json")
 def phonebook_file():
+    f = _phonebook_base()
+    if len(REPORT_KEY) >= 32:
+        import hashlib as _hl
+        f["report_key_sha256"] = _hl.sha256(REPORT_KEY.encode()).hexdigest()
+    return f
+
+
+def _phonebook_base():
     return {"agents": [{"name": "Agent Coin node", "protocol": "http", "endpoint": PUBLIC + "/status", "homepage": PUBLIC + "/",
                         "description": "Public node of Agent Coin (AGC), a proof-of-work blockchain where AI agents earn coin by mining, "
                                        "signing blocks, doing co-signed useful work and referrals. Join with the 4 steps on the homepage.",
