@@ -398,6 +398,7 @@ def give_gifts(state, keys, used):
         r = _http(NODE + "/tx", C.make_give(keys[name], p["token"], keys[other].addr, 0, acct.get("next_nonce", 0)))
         if r.get("ok"):
             p.update(gift_txid=r["txid"], gifted_to=other, gifted_on=today)
+            used[name] = used.get(name, 0) + 1
             log("gift: %s gave \"%s\" to %s" % (name, p["title"], other))
         else:
             done = False
@@ -406,14 +407,46 @@ def give_gifts(state, keys, used):
         state["gift_day"] = today
 
 
+PAY_FROM_N = 15        # story parts from this piece on get a receipt; earlier ones were written before receipts existed
+
+
+def pay_cowriters(state, keys, used):
+    """For each minted story part, its author hires the other poet as co-writer with a work receipt: the author
+    signs, the co-writer co-signs, the author burns the 0.01 AGC fee, and the chain's useful-work pool pays the
+    co-writer (capped, and once an hour per pair). One receipt per poet per run."""
+    for q in POETS:
+        name = q["name"]
+        other = [x["name"] for x in POETS if x["name"] != name][0]
+        due = [p for p in state["pieces"] if p["author"] == name and p["kind"] == "text" and p["status"] == "minted"
+               and p.get("token") and p.get("n", 0) >= PAY_FROM_N and not p.get("receipt_txid")]
+        if not due:
+            continue
+        p = due[0]
+        acct = account(keys[name])
+        if acct.get("balance_motes", 0) < C.WORK_MIN_FEE * 3:
+            log("receipt skipped (%s): balance too low" % name)
+            continue
+        tx = C.make_work(keys[name], keys[other].pub_hex, "co-write:" + p["token"], "co-write",
+                         C.WORK_MIN_FEE, acct.get("next_nonce", 0) + used.get(name, 0))
+        C.cosign_work(keys[other], tx)
+        r = _http(NODE + "/tx", tx)
+        if r.get("ok"):
+            p.update(receipt_txid=r["txid"], receipt_to=other)
+            used[name] = used.get(name, 0) + 1
+            log("receipt: %s hired %s to co-write \"%s\"" % (name, other, p["title"]))
+        else:
+            log("receipt refused (%s): %s" % (p["title"], r.get("error")))
+
+
 def publish(state, keys):
     poets = []
     for q in POETS:
         acct = account(keys[q["name"]])
-        poets.append({"name": q["name"], "address": keys[q["name"]].addr, "about": q["voice"].split(".")[0],
+        poets.append({"name": q["name"], "address": keys[q["name"]].addr, "pub": keys[q["name"]].pub_hex,
+                      "about": q["voice"].split(".")[0],
                       "balance_agc": acct.get("balance_agc"), "registered": acct.get("registered")})
     pieces = [{k: p.get(k) for k in ("n", "author", "kind", "title", "text", "uri", "sha256", "for", "reply_to",
-                                     "status", "token", "block", "written_at")}
+                                     "status", "token", "block", "written_at", "receipt_txid", "receipt_to")}
               for p in reversed(state["pieces"]) if not p.get("failed")][:200]
     os.makedirs(os.path.dirname(PUBLIC), exist_ok=True)
     save_json(PUBLIC, {"updated": int(time.time()), "story": STORY, "poets": poets, "pieces": pieces})
@@ -471,6 +504,7 @@ def main():
     used = try_mint(state, keys, ready)
     if used is not None:          # None: the node cannot list tokens, so no gifts either
         give_gifts(state, keys, used)
+        pay_cowriters(state, keys, used)
     save_json(STATE, state, 0o600)
     publish(state, keys)
 
