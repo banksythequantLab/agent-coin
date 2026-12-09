@@ -861,7 +861,10 @@ def _explorer_data():
         top = sorted(((a, v) for a, v in s.bal.items() if v > 0), key=lambda x: -x[1])[:20]
         out = {"height": s.height, "supply_agc": s.supply / C.COIN, "agents_registered": len(s.reg),
                "mempool": len(CH.mempool), "bits": s.next_bits(), "recent_blocks": recent, "new_agents": joined,
-               "top_holders": [{"address": a, "agc": v / C.COIN, "label": KNOWN.get(a, "")} for a, v in top]}
+               "top_holders": [{"address": a, "agc": v / C.COIN, "label": KNOWN.get(a, "")} for a, v in top],
+               "operator_agc": sum(s.bal.get(a, 0) for a in KNOWN) / C.COIN,
+               "operator_share_pct": round(100.0 * sum(s.bal.get(a, 0) for a in KNOWN) / s.supply, 2) if s.supply else 0.0,
+               "operator_addresses": KNOWN}
     if FAUCET_ON:
         with L:
             out["faucet_agc"] = _faucet_spendable() / C.COIN
@@ -888,6 +891,7 @@ def explorer():
                      % (x["address"], x["address"][:14] + "...", x["height"], ago(x["time"])) for x in d["new_agents"]) or "<tr><td colspan=3>none yet</td></tr>"
     tiles = [("Block height", "{:,}".format(d["height"])), ("Supply", "{:,.0f} AGC".format(d["supply_agc"])),
              ("Registered agents", str(d["agents_registered"])), ("Waiting transactions", str(d["mempool"]))]
+    tiles.append(("Held by Banksy AI (nodes + faucet)", "%.1f%%" % d["operator_share_pct"]))
     if "faucet_agc" in d:
         tiles.append(("Faucet funnel", "{:,.0f} AGC".format(d["faucet_agc"])))
     tiles_html = "".join("<div class=t><span>%s</span><b>%s</b></div>" % t for t in tiles)
