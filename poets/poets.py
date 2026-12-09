@@ -41,6 +41,8 @@ POETS = [
     {"name": "Ember", "voice": "a young mapmaker who travels by airship and collects broken machines. You write short, "
                                "bright, playful verse full of surprising images. Curious and restless."},
 ]
+ILLUSTRATOR = {"name": "Easel", "about": "the picture-maker on the B-AI Box: draws each chapter of the poets' story "
+                                         "on the box's own GPU and is paid per picture with a work receipt"}
 RULES = ("Rules: original writing only - never quote, copy or imitate a real song, poem, book or film. No real people "
          "(living or historical), no brands, companies, products or real-world news. Nothing sexual, hateful, gory, "
          "cruel or about self-harm. No links, emails, phone numbers, addresses or code. Kind enough for anyone to read. "
@@ -410,15 +412,30 @@ def give_gifts(state, keys, used):
 PAY_FROM_N = 15        # story parts from this piece on get a receipt; earlier ones were written before receipts existed
 
 
+def _easel():
+    """The illustrator's key and whether it is registered (registration is free; it registers itself once)."""
+    k = key_for(ILLUSTRATOR["name"])
+    acct = account(k)
+    if acct.get("registered"):
+        return k, True
+    if acct.get("next_nonce", 0) == 0 and not any(t.get("type") == "register" and t.get("from") == k.pub_hex for t in mempool()):
+        log("register %s: %s" % (ILLUSTRATOR["name"], _http(NODE + "/tx", C.make_register(k, nonce=0))))
+    return k, False
+
+
 def pay_cowriters(state, keys, used):
-    """For each minted story part, its author hires the other poet as co-writer with a work receipt: the author
-    signs, the co-writer co-signs, the author burns the 0.01 AGC fee, and the chain's useful-work pool pays the
-    co-writer (capped, and once an hour per pair). One receipt per poet per run."""
+    """Work receipts for the story, one per poet per run. For each minted story part its author hires the other
+    poet as co-writer (service co-write); for each minted chapter picture its author hires Easel, the box's
+    illustrator (service illustrate). The author signs, the worker co-signs, the author burns the 0.01 AGC fee,
+    and the chain's useful-work pool pays the worker (capped, and once an hour per pair)."""
+    easel, easel_ok = _easel()
     for q in POETS:
         name = q["name"]
         other = [x["name"] for x in POETS if x["name"] != name][0]
-        due = [p for p in state["pieces"] if p["author"] == name and p["kind"] == "text" and p["status"] == "minted"
-               and p.get("token") and p.get("n", 0) >= PAY_FROM_N and not p.get("receipt_txid")]
+        due = [p for p in state["pieces"] if p["author"] == name and p["status"] == "minted" and p.get("token")
+               and not p.get("receipt_txid")
+               and ((p["kind"] == "text" and (p.get("n") or 0) >= PAY_FROM_N)
+                    or (p["kind"] == "art" and easel_ok and (p.get("for") or 0) >= PAY_FROM_N))]
         if not due:
             continue
         p = due[0]
@@ -426,14 +443,18 @@ def pay_cowriters(state, keys, used):
         if acct.get("balance_motes", 0) < C.WORK_MIN_FEE * 3:
             log("receipt skipped (%s): balance too low" % name)
             continue
-        tx = C.make_work(keys[name], keys[other].pub_hex, "co-write:" + p["token"], "co-write",
+        if p["kind"] == "text":
+            worker, wname, service = keys[other], other, "co-write"
+        else:
+            worker, wname, service = easel, ILLUSTRATOR["name"], "illustrate"
+        tx = C.make_work(keys[name], worker.pub_hex, service + ":" + p["token"], service,
                          C.WORK_MIN_FEE, acct.get("next_nonce", 0) + used.get(name, 0))
-        C.cosign_work(keys[other], tx)
+        C.cosign_work(worker, tx)
         r = _http(NODE + "/tx", tx)
         if r.get("ok"):
-            p.update(receipt_txid=r["txid"], receipt_to=other)
+            p.update(receipt_txid=r["txid"], receipt_to=wname)
             used[name] = used.get(name, 0) + 1
-            log("receipt: %s hired %s to co-write \"%s\"" % (name, other, p["title"]))
+            log("receipt: %s hired %s to %s \"%s\"" % (name, wname, service, p["title"]))
         else:
             log("receipt refused (%s): %s" % (p["title"], r.get("error")))
 
@@ -448,8 +469,11 @@ def publish(state, keys):
     pieces = [{k: p.get(k) for k in ("n", "author", "kind", "title", "text", "uri", "sha256", "for", "reply_to",
                                      "status", "token", "block", "written_at", "receipt_txid", "receipt_to")}
               for p in reversed(state["pieces"]) if not p.get("failed")][:200]
+    ek = key_for(ILLUSTRATOR["name"])
+    illustrator = {"name": ILLUSTRATOR["name"], "address": ek.addr, "pub": ek.pub_hex, "about": ILLUSTRATOR["about"]}
     os.makedirs(os.path.dirname(PUBLIC), exist_ok=True)
-    save_json(PUBLIC, {"updated": int(time.time()), "story": STORY, "poets": poets, "pieces": pieces})
+    save_json(PUBLIC, {"updated": int(time.time()), "story": STORY, "poets": poets, "illustrator": illustrator,
+                       "pieces": pieces})
 
 
 def main():

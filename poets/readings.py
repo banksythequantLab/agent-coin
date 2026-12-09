@@ -47,7 +47,11 @@ def speak(engine, voice, text, path):
 
 def main():
     os.makedirs(AUDIO, exist_ok=True)
-    todo = [t for t in tokens() if t.get("creator") in POETS and t.get("kind") in ("poem", "text") and t.get("text")
+    # The same work minted twice (Dec 8 resends) is read once, at its first mint, as the gallery shows it.
+    first = {}
+    for t in sorted(tokens(), key=lambda t: t.get("minted_at_block", 0)):
+        first.setdefault((t.get("creator"), t.get("title"), t.get("text")), t)
+    todo = [t for t in first.values() if t.get("creator") in POETS and t.get("kind") in ("poem", "text") and t.get("text")
             and not os.path.exists(os.path.join(AUDIO, t["token"] + ".mp3"))]
     if not todo:
         return

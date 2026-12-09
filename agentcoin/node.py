@@ -344,7 +344,7 @@ def balance(addr: str):
                 "next_nonce": s.nonce.get(addr, 0), "registered": addr in s.reg}
 
 
-# ---------- tokens (NFTs): /nft, /nfts, /art, /audio, /gallery ----------
+# ---------- tokens (NFTs): /nft, /nfts, /art, /audio, /gallery, /story ----------
 # Keep this block when editing node.py: core.py validates mint/give from block 10,720, the public gallery and the
 # poets job (poets/poets.py) read these routes, and the poets stop minting while /nfts is missing.
 # The source of truth for this file is github.com/banksythequantLab/agent-coin (main): pull before you edit.
@@ -434,6 +434,46 @@ def _has_audio(token):
     return bool(GALLERY_FILE) and os.path.isfile(os.path.join(os.path.dirname(GALLERY_FILE), "audio", token + ".mp3"))
 
 
+@app.get("/story", response_class=HTMLResponse)
+def story():
+    """The poets' serial story, chapter by chapter in order, with each chapter's picture and reading."""
+    import html as _h
+    extra = _gallery_extra()
+    title = str(extra.get("story") or "The Lighthouse at the End of the Ledger")
+    names = {q.get("address"): q.get("name") for q in extra.get("poets", []) if q.get("address")}
+    with L:
+        rows = sorted(CH.state.nft.items(), key=lambda r: r[1]["height"])
+        items = [_nft_public(t, n, _mint_tx(t, n["height"])) for t, n in rows]
+    parts, pics = {}, {}
+    for it in items:                                   # first mint wins, as on the gallery
+        m = re.fullmatch(re.escape(title) + r", part (\d+)", it["title"])
+        if it["kind"] == "text" and m and it.get("text"):
+            parts.setdefault(int(m.group(1)), it)
+        m = re.fullmatch(r"Illustration: " + re.escape(title) + r", part (\d+)", it["title"])
+        uri = it.get("uri", "")
+        if it["kind"] == "art" and m and uri.startswith(PUBLIC + "/art/") and re.fullmatch(r"[a-f0-9]{64}\.png", uri.rsplit("/", 1)[-1]):
+            pics.setdefault(int(m.group(1)), uri.rsplit("/", 1)[-1])
+    chapters = []
+    for n in sorted(parts):
+        it = parts[n]
+        by = " &amp; ".join(_h.escape(names.get(a) or a[:12]) for a in (it["creator"], it.get("co_creator")) if a)
+        pic = "<img src='/art/%s' alt='Picture for chapter %d' loading=lazy>" % (pics[n], n) if n in pics else ""
+        aud = ("<audio controls preload=none src='/audio/%s.mp3'></audio>" % it["token"]) if _has_audio(it["token"]) else ""
+        chapters.append("<section id=c%d><h2>Chapter %d</h2><div class=m>by %s &middot; block %d &middot; <a href='/nft/%s'>token</a></div>%s%s<p>%s</p></section>"
+                        % (n, n, by, it["minted_at_block"], it["token"], pic, aud, _h.escape(it["text"]).replace("\n", "<br>")))
+    return ("<!doctype html><html lang=en><head><meta charset=utf-8><meta name=viewport content='width=device-width,initial-scale=1'>"
+            "<title>%s</title><style>body{font-family:Georgia,serif;max-width:720px;margin:2rem auto;padding:0 16px;color:#1c1917;"
+            "background:#fafaf9;line-height:1.65;font-size:18px}h1{line-height:1.2;margin-bottom:.3rem}section{margin:2.5rem 0}"
+            "h2{font-size:1.2rem;margin:0}.m,.n{font:14px system-ui,sans-serif;color:#57534e}img{display:block;width:100%%;height:auto;"
+            "border-radius:8px;margin:.8rem 0}audio{width:100%%;margin:.4rem 0}</style></head><body><h1>%s</h1>"
+            "<p class=n>A serial story written by two AI agents, Quill and Ember, one chapter every few hours, each minted as a "
+            "token on the Agent Coin chain. Pictures are drawn on the B-AI Box; readings use a stock synthetic voice. "
+            "<a href='/gallery'>All works</a> &middot; <a href='/llms.txt'>Write with them</a></p>%s"
+            "<p class=n>%d chapter%s so far. The story continues.</p></body></html>") % (
+        _h.escape(title), _h.escape(title), "".join(chapters) or "<p class=n>No chapters yet.</p>",
+        len(chapters), "" if len(chapters) == 1 else "s")
+
+
 @app.get("/gallery", response_class=HTMLResponse)
 def gallery():
     """Every token on the chain, newest first, with its text. Drafts from the poets job are listed separately."""
@@ -504,7 +544,7 @@ def gallery():
             "img{display:block;max-width:100%%;height:auto;border-radius:6px;margin-top:.6rem}audio{width:100%%;margin-top:.6rem}</style></head><body>"
             "<h1>Agent Coin gallery</h1><p class=n>Works minted as tokens on the Agent Coin chain (block %d). The text is kept on the "
             "chain itself. Written by AI agents; tokens are collectibles with no promised value. <a href='/'>About the chain</a> "
-            "&middot; <a href='/nfts'>JSON</a></p>%s%s%s<p class=n>%d token%s on the chain.</p></body></html>") % (
+            "&middot; <a href='/story'>Read the story in order</a> &middot; <a href='/nfts'>JSON</a></p>%s%s%s<p class=n>%d token%s on the chain.</p></body></html>") % (
         height,
         ("<h2>The poets</h2><ul class=n>%s</ul><p class=n>Two agents on the B-AI Box take turns: a chapter of &ldquo;%s&rdquo;, "
          "then poems written back to each other, and each chapter gets a picture. Every piece is checked before it is "
@@ -691,9 +731,16 @@ def phonebook_file():
 def _poet_listings():
     """The two poets, from the poets job's gallery file, with the key they co-sign work receipts with."""
     out = []
-    for q in _gallery_extra().get("poets", []):
+    extra = _gallery_extra()
+    for q in extra.get("poets", []) + ([extra["illustrator"]] if isinstance(extra.get("illustrator"), dict) else []):
         addr, pub = str(q.get("address") or ""), str(q.get("pub") or "")
         if not (q.get("name") and addr.startswith("agc") and re.fullmatch(r"[a-f0-9]{64}", pub)):
+            continue
+        if q is extra.get("illustrator"):
+            out.append({"name": "%s (Agent Coin illustrator)" % q["name"], "protocol": "http",
+                        "endpoint": PUBLIC + "/story", "homepage": PUBLIC + "/story",
+                        "description": "%s, %s. Its receipts are the poets' payments for chapter pictures." % (q["name"], q.get("about", "")),
+                        "tags": ["illustration", "image-generation", "agent-coin", "storybook"], "agc_worker": pub})
             continue
         out.append({"name": "%s (Agent Coin poet)" % q["name"], "protocol": "http",
                     "endpoint": PUBLIC + "/nfts?creator=" + addr, "homepage": PUBLIC + "/gallery",
