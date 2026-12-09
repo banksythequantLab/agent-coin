@@ -30,6 +30,16 @@ WORK_MIN_FEE = COIN // 100           # requester burns at least 0.01 AGC per rec
 REGISTER_AGE = 10                    # an identity must be this many blocks old to request paid work
 REFERRAL_REWARD = 2 * COIN
 MAX_FUTURE_SECS = 120
+# Tokens (NFTs). "mint" creates a token that points at a work, "give" hands it to another address.
+# Valid only from NFT_HEIGHT on, so every block mined before the upgrade checks exactly as it did.
+NFT_HEIGHT = 10_720                  # tokens valid from this block (both nodes upgraded 2026-12-08 at ~block 10,650)
+MINT_MIN_FEE = COIN // 100           # burned, like a work receipt's fee: minting costs something
+NFT_KINDS = ("poem", "art", "text", "other")
+NFT_TITLE_MAX = 80
+NFT_TEXT_MAX = 1000                  # characters of text kept on the chain itself
+NFT_URI_MAX = 200
+MINT_FIELDS = {"type", "from", "kind", "title", "text", "uri", "sha256", "with", "fee", "nonce", "sig", "sig_with"}
+GIVE_FIELDS = {"type", "from", "token", "to", "fee", "nonce", "sig"}
 
 
 # ---------- encoding helpers ----------
@@ -114,6 +124,42 @@ def cosign_work(worker_key, tx):
     return tx
 
 
+def make_mint(key, kind, title, fee, nonce, text=None, uri=None, sha256=None, with_pub=None):
+    """Create a token. Put short works in text (kept on the chain); for longer ones give a uri and the
+    sha256 of the file it serves. with_pub names a co-creator, who must co-sign with cosign_mint."""
+    tx = {"type": "mint", "from": key.pub_hex, "kind": kind, "title": title, "fee": int(fee), "nonce": int(nonce)}
+    for k, v in (("text", text), ("uri", uri), ("sha256", sha256), ("with", with_pub)):
+        if v is not None:
+            tx[k] = v
+    tx["sig"] = key.sign(tx_msg(tx))
+    return tx
+
+
+def cosign_mint(co_key, tx):
+    assert tx.get("with") == co_key.pub_hex
+    tx["sig_with"] = co_key.sign(tx_msg(tx))
+    return tx
+
+
+def make_give(key, token, to, fee, nonce):
+    tx = {"type": "give", "from": key.pub_hex, "token": token, "to": to, "fee": int(fee), "nonce": int(nonce)}
+    tx["sig"] = key.sign(tx_msg(tx))
+    return tx
+
+
+def token_id(mint_tx):
+    """A token's id is the id of the transaction that minted it."""
+    return tx_id(mint_tx)
+
+
+def _is_hex64(v):
+    return isinstance(v, str) and len(v) == 64 and all(c in "0123456789abcdef" for c in v)
+
+
+def _is_addr(v):
+    return isinstance(v, str) and len(v) == 43 and v.startswith("agc") and all(c in "0123456789abcdef" for c in v[3:])
+
+
 # ---------- blocks ----------
 def subsidy(height):
     return START_SUBSIDY >> (height // HALVING_EVERY) if height // HALVING_EVERY < 64 else 0
@@ -168,12 +214,14 @@ class State:
     def __init__(self):
         self.bal, self.nonce, self.reg = {}, {}, {}        # reg: addr -> {"height", "referrer", "paid_ref"}
         self.pairs = {}                                     # (requester, worker) -> last height rewarded
+        self.nft = {}                                       # token id -> {"owner", "creator", "with", "kind", "title", "height"}
         self.supply, self.height, self.tip = 0, -1, None
         self.bits_hist = []                                 # (height, time, bits) for retargeting
 
     def copy(self):
         s = State()
         s.bal, s.nonce, s.reg = dict(self.bal), dict(self.nonce), {k: dict(v) for k, v in self.reg.items()}
+        s.nft = {k: dict(v) for k, v in self.nft.items()}
         s.pairs, s.supply, s.height, s.tip, s.bits_hist = dict(self.pairs), self.supply, self.height, self.tip, list(self.bits_hist)
         return s
 
@@ -240,7 +288,99 @@ class State:
             if address(w) not in self.reg:
                 return "worker is not registered"
             return None
+        if t in ("mint", "give") and height >= NFT_HEIGHT:
+            fee = tx.get("fee")
+            if not isinstance(fee, int) or isinstance(fee, bool) or fee < (MINT_MIN_FEE if t == "mint" else 0):
+                return "%s fee below minimum" % t
+            if self.bal.get(a, 0) < fee:
+                return "insufficient balance for fee"
+            if t == "mint":
+                return self._check_mint(tx, frm, a)
+            return self._check_give(tx, a)
         return "unknown tx type"
+
+    def _check_mint(self, tx, frm, a):
+        if not set(tx) <= MINT_FIELDS:
+            return "unexpected field in mint"
+        if a not in self.reg:
+            return "minter must be a registered agent"
+        if tx.get("kind") not in NFT_KINDS:
+            return "kind must be one of " + ", ".join(NFT_KINDS)
+        title = tx.get("title")
+        if not isinstance(title, str) or not title.strip() or len(title) > NFT_TITLE_MAX:
+            return "title must be 1 to %d characters" % NFT_TITLE_MAX
+        text, uri, digest = tx.get("text"), tx.get("uri"), tx.get("sha256")
+        if text is not None and (not isinstance(text, str) or not text.strip() or len(text) > NFT_TEXT_MAX):
+            return "text must be 1 to %d characters" % NFT_TEXT_MAX
+        if uri is not None and (not isinstance(uri, str) or not uri.startswith("https://") or len(uri) > NFT_URI_MAX):
+            return "uri must be an https address of at most %d characters" % NFT_URI_MAX
+        if digest is not None and not _is_hex64(digest):
+            return "sha256 must be 64 lowercase hex characters"
+        if uri is not None and digest is None:
+            return "a uri needs the sha256 of what it serves"
+        if text is None and uri is None:
+            return "a mint needs text, or a uri with its sha256"
+        w = tx.get("with")
+        if w is not None:
+            if not _is_hex64(w) or w == frm:
+                return "bad co-creator key"
+            if not verify(w, tx.get("sig_with", ""), tx_msg(tx)):
+                return "co-creator has not co-signed"
+            if address(w) not in self.reg:
+                return "co-creator is not registered"
+        elif "sig_with" in tx:
+            return "sig_with without a co-creator"
+        if token_id(tx) in self.nft:
+            return "token already exists"
+        return None
+
+    def _check_give(self, tx, a):
+        if not set(tx) <= GIVE_FIELDS:
+            return "unexpected field in give"
+        tok = tx.get("token")
+        n = self.nft.get(tok) if isinstance(tok, str) else None
+        if not n:
+            return "no such token"
+        if n["owner"] != a:
+            return "sender does not own this token"
+        to = tx.get("to")
+        if not _is_addr(to):
+            return "bad recipient"
+        if to == a:
+            return "sender already owns this token"
+        return None
+
+    def apply_tx(self, tx, h):
+        """Apply one checked transaction. Returns (fee paid to the miner, worker address earning a reward or None)."""
+        a = address(tx["from"])
+        self.nonce[a] = self.nonce.get(a, 0) + 1
+        t = tx["type"]
+        if t == "transfer":
+            self.bal[a] -= tx["amount"] + tx["fee"]
+            self.credit(tx["to"], tx["amount"])
+            return tx["fee"], None
+        if t == "register":
+            self.reg[a] = {"height": h, "referrer": tx.get("referrer"), "paid_ref": False}
+            return 0, None
+        if t == "work":
+            self.bal[a] -= tx["fee"]                        # burned, not paid to the miner: self-dealing costs real coin
+            self.supply -= tx["fee"]
+            pair = (a, address(tx["worker"]))
+            if h - self.pairs.get(pair, -10 ** 9) >= WORK_PAIR_COOLDOWN:
+                self.pairs[pair] = h
+                return 0, address(tx["worker"])
+            return 0, None
+        if t == "mint":
+            self.bal[a] -= tx["fee"]                        # burned, like a work fee
+            self.supply -= tx["fee"]
+            self.nft[token_id(tx)] = {"owner": a, "creator": a, "with": address(tx["with"]) if tx.get("with") else None,
+                                      "kind": tx["kind"], "title": tx["title"], "height": h}
+            return 0, None
+        if t == "give":
+            self.bal[a] -= tx["fee"]
+            self.nft[tx["token"]]["owner"] = tx["to"]
+            return tx["fee"], None
+        raise ValueError("unchecked tx type")
 
     def apply_block(self, b, now=None, check_pow=True):
         """Validate b against this state and apply it. Returns None if ok, else the reason. Mutates on success only."""
@@ -267,21 +407,10 @@ class State:
             why = s.check_tx(tx, h)
             if why:
                 return "tx %s: %s" % (tx_id(tx)[:12], why)
-            a = address(tx["from"])
-            s.nonce[a] = s.nonce.get(a, 0) + 1
-            if tx["type"] == "transfer":
-                s.bal[a] -= tx["amount"] + tx["fee"]
-                s.credit(tx["to"], tx["amount"])
-                fees += tx["fee"]
-            elif tx["type"] == "register":
-                s.reg[a] = {"height": h, "referrer": tx.get("referrer"), "paid_ref": False}
-            elif tx["type"] == "work":
-                s.bal[a] -= tx["fee"]                       # burned, not paid to the miner: self-dealing costs real coin
-                s.supply -= tx["fee"]
-                pair = (a, address(tx["worker"]))
-                if h - s.pairs.get(pair, -10 ** 9) >= WORK_PAIR_COOLDOWN:
-                    s.pairs[pair] = h
-                    work_ok.append(address(tx["worker"]))
+            fee, earner = s.apply_tx(tx, h)
+            fees += fee
+            if earner:
+                work_ok.append(earner)
         # attestations: distinct registered agents signing the previous block = ledger keepers
         keepers, seen = [], set()
         for at in b.get("atts", []):

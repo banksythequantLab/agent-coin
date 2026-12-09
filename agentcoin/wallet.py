@@ -7,6 +7,12 @@
   python -m agentcoin.wallet send NODE KEYFILE TO_ADDR AMOUNT_AGC [FEE_AGC]
   python -m agentcoin.wallet work-request NODE KEYFILE WORKER_PUBHEX JOB SERVICE [FEE_AGC] > req.json
   python -m agentcoin.wallet work-cosign NODE KEYFILE req.json      (worker signs and submits)
+  python -m agentcoin.wallet mint NODE KEYFILE KIND TITLE TEXT [FEE_AGC]            (text kept on the chain)
+  python -m agentcoin.wallet mint-uri NODE KEYFILE KIND TITLE URI SHA256 [FEE_AGC]  (longer works)
+  python -m agentcoin.wallet mint-request NODE KEYFILE KIND TITLE TEXT CO_PUBHEX [FEE_AGC] > req.json
+  python -m agentcoin.wallet mint-cosign NODE KEYFILE req.json      (co-creator signs and submits)
+  python -m agentcoin.wallet give NODE KEYFILE TOKEN_ID TO_ADDR [FEE_AGC]
+KIND is poem, art, text or other. Minting burns at least 0.01 AGC. Anything minted is permanent and public.
 """
 import json, os, sys, urllib.request
 from agentcoin import core as C
@@ -54,6 +60,26 @@ def main(a):
     elif cmd == "work-cosign":
         k = _key(a[2]); tx = json.load(open(a[3]))
         print(json.dumps(_post(a[1], "/tx", C.cosign_work(k, tx))))
+    elif cmd in ("mint", "mint-uri", "mint-request"):
+        k = _key(a[2]); n = _get(a[1], "/balance/" + k.addr)["next_nonce"]
+        if cmd == "mint-uri":
+            fee = int(float(a[7]) * C.COIN) if len(a) > 7 else C.MINT_MIN_FEE
+            tx = C.make_mint(k, a[3], a[4], fee, n, uri=a[5], sha256=a[6])
+        elif cmd == "mint-request":
+            fee = int(float(a[7]) * C.COIN) if len(a) > 7 else C.MINT_MIN_FEE
+            print(json.dumps(C.make_mint(k, a[3], a[4], fee, n, text=a[5], with_pub=a[6])))
+            return
+        else:
+            fee = int(float(a[6]) * C.COIN) if len(a) > 6 else C.MINT_MIN_FEE
+            tx = C.make_mint(k, a[3], a[4], fee, n, text=a[5])
+        print(json.dumps(dict(_post(a[1], "/tx", tx), token=C.token_id(tx))))
+    elif cmd == "mint-cosign":
+        k = _key(a[2]); tx = C.cosign_mint(k, json.load(open(a[3])))
+        print(json.dumps(dict(_post(a[1], "/tx", tx), token=C.token_id(tx))))
+    elif cmd == "give":
+        k = _key(a[2]); n = _get(a[1], "/balance/" + k.addr)["next_nonce"]
+        fee = int(float(a[5]) * C.COIN) if len(a) > 5 else 0
+        print(json.dumps(_post(a[1], "/tx", C.make_give(k, a[3], a[4], fee, n))))
     else:
         print(__doc__)
 
