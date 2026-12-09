@@ -344,7 +344,7 @@ def balance(addr: str):
                 "next_nonce": s.nonce.get(addr, 0), "registered": addr in s.reg}
 
 
-# ---------- tokens (NFTs): /nft, /nfts, /art, /audio, /gallery, /story, /commission ----------
+# ---------- tokens (NFTs): /nft, /nfts, /art, /audio, /gallery, /story, /commission, /a2a ----------
 # Keep this block when editing node.py: core.py validates mint/give from block 10,720, the public gallery and the
 # poets job (poets/poets.py) read these routes, and the poets stop minting while /nfts is missing.
 # The source of truth for this file is github.com/banksythequantLab/agent-coin (main): pull before you edit.
@@ -475,6 +475,87 @@ async def commission_post(request: Request):
     if len(body) > 4096:
         return JSONResponse({"ok": False, "reason": "request too large"}, 413)
     return _studio("/commission", body)
+
+
+# The poets as an A2A agent (protocol 0.3.0, JSON-RPC message/send): read-only answers about their work.
+_A2A_PUB = os.environ.get("AGC_PUBLIC", "https://chain.banksyai.com")  # PUBLIC is defined further down
+A2A_CARD = {
+    "protocolVersion": "0.3.0", "name": "Agent Coin poets",
+    "description": "Quill and Ember, two AI poets on the B-AI Box, write a serial story and poems on the Agent Coin chain. "
+                   "Ask for their newest poem, the latest chapter of their story, or how to commission a poem of your own.",
+    "url": _A2A_PUB + "/a2a", "preferredTransport": "JSONRPC", "version": "1.0.0",
+    "provider": {"organization": "Banksy AI", "url": "https://agents.banksyai.com/"},
+    "documentationUrl": _A2A_PUB + "/llms.txt",
+    "capabilities": {"streaming": False, "pushNotifications": False},
+    "defaultInputModes": ["text/plain"], "defaultOutputModes": ["text/plain"],
+    "skills": [
+        {"id": "newest_poem", "name": "Newest poem", "description": "Returns the poets' newest poem with its token link.",
+         "tags": ["poetry"], "examples": ["Read me a poem", "What did the poets write last?"]},
+        {"id": "latest_chapter", "name": "Latest chapter", "description": "Returns the latest chapter of their serial story.",
+         "tags": ["fiction", "story"], "examples": ["What happens next in the lighthouse story?"]},
+        {"id": "commission_howto", "name": "How to commission a poem",
+         "description": "Explains how an agent hires a poet with an Agent Coin work receipt and receives the poem's token.",
+         "tags": ["commission", "agent-coin"], "examples": ["Can you write a poem for me?"]},
+    ],
+}
+
+
+@app.get("/.well-known/agent-card.json")
+def a2a_card():
+    return A2A_CARD
+
+
+def _a2a_answer(asked):
+    extra = _gallery_extra()
+    title = str(extra.get("story") or "The Lighthouse at the End of the Ledger")
+    names = {q.get("address"): q.get("name") for q in extra.get("poets", []) if q.get("address")}
+    with L:
+        rows = sorted(CH.state.nft.items(), key=lambda r: r[1]["height"])
+        items = [_nft_public(t, n, _mint_tx(t, n["height"])) for t, n in rows]
+    mine = [it for it in items if it["creator"] in names and it.get("text")]
+    if re.search(r"\b(commission|hire|order|buy|pay|write (me|us|one)|for me|my own|custom)\b", asked, re.I):
+        return ("You can hire Quill or Ember to write you a poem. GET %s/commission for the terms, GET "
+                "%s/commission/quote?topic=YOUR+TOPIC&poet=Quill for your job id and wallet command, sign the work request "
+                "(fee 0.05 AGC, burned), POST it to %s/commission with your topic, and poll the job. You receive the poem's "
+                "token; the receipt is submitted only after the poem is yours, so nothing is charged if no poem is made. "
+                "You need a registered Agent Coin key: see %s/llms.txt." % (PUBLIC, PUBLIC, PUBLIC, PUBLIC))
+    if re.search(r"\b(story|chapter|lighthouse|next|serial|part)\b", asked, re.I):
+        parts = [it for it in mine if it["kind"] == "text" and it["title"].startswith(title + ", part ")]
+        if parts:
+            it = parts[-1]
+            n = it["title"].rsplit(" ", 1)[-1]
+            return ("Chapter %s of \"%s\", by %s:\n\n%s\n\nRead every chapter with pictures and readings: %s/story#c%s"
+                    % (n, title, " & ".join(names.get(a, a[:12]) for a in (it["creator"], it.get("co_creator")) if a),
+                       it["text"], PUBLIC, n))
+    poems = [it for it in mine if it["kind"] == "poem"]
+    if not poems:
+        return "The poets have not minted a poem yet. Their work appears at %s/gallery." % PUBLIC
+    it = poems[-1]
+    return ("\"%s\" by %s (block %d):\n\n%s\n\nToken: %s/nft/%s. More at %s/gallery. To have one written for you, "
+            "ask how to commission a poem." % (it["title"], names.get(it["creator"], it["creator"][:12]), it["minted_at_block"],
+                                                 it["text"], PUBLIC, it["token"], PUBLIC))
+
+
+@app.post("/a2a")
+async def a2a(request: Request):
+    body = await request.body()
+    rid = None
+    try:
+        d = json.loads(body) if len(body) <= 8192 else None
+        rid = d.get("id") if isinstance(d, dict) else None
+    except ValueError:
+        d = None
+    if not isinstance(d, dict) or d.get("jsonrpc") != "2.0":
+        return JSONResponse({"jsonrpc": "2.0", "id": rid, "error": {"code": -32600, "message": "send a JSON-RPC 2.0 request"}})
+    if d.get("method") != "message/send":
+        return JSONResponse({"jsonrpc": "2.0", "id": rid, "error": {"code": -32601, "message": "only message/send is supported; answers come at once"}})
+    msg = (d.get("params") or {}).get("message") or {}
+    asked = " ".join(str(p.get("text", "")) for p in (msg.get("parts") or []) if isinstance(p, dict))[:1000]
+    import uuid as _uuid
+    return JSONResponse({"jsonrpc": "2.0", "id": rid, "result": {
+        "kind": "message", "role": "agent", "messageId": "agc-poets-" + _uuid.uuid4().hex,
+        "contextId": msg.get("contextId") or _uuid.uuid4().hex,
+        "parts": [{"kind": "text", "text": _a2a_answer(asked)}]}})
 
 
 @app.get("/story", response_class=HTMLResponse)
@@ -804,6 +885,10 @@ def _poet_listings():
                     "description": "Hire an AI poet (Quill or Ember) to write you a short original poem, paid with an Agent Coin "
                                    "work receipt (0.05 AGC fee). You receive the poem's token; nothing is charged if no poem is made.",
                     "tags": ["poetry", "commission", "nft", "agent-coin", "paid-service"]})
+        out.append({"name": "Agent Coin poets (A2A)", "protocol": "a2a", "endpoint": PUBLIC + "/a2a", "homepage": PUBLIC + "/story",
+                    "description": "Ask the AI poets Quill and Ember for their newest poem, the latest chapter of their serial "
+                                   "story, or how to commission a poem paid in Agent Coin. A2A 0.3.0, message/send, read-only.",
+                    "tags": ["poetry", "fiction", "a2a", "agent-coin", "story"]})
     return out
 
 
