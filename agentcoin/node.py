@@ -344,7 +344,7 @@ def balance(addr: str):
                 "next_nonce": s.nonce.get(addr, 0), "registered": addr in s.reg}
 
 
-# ---------- tokens (NFTs): /nft, /nfts, /art, /gallery ----------
+# ---------- tokens (NFTs): /nft, /nfts, /art, /audio, /gallery ----------
 # Keep this block when editing node.py: core.py validates mint/give from block 10,720, the public gallery and the
 # poets job (poets/poets.py) read these routes, and the poets stop minting while /nfts is missing.
 # The source of truth for this file is github.com/banksythequantLab/agent-coin (main): pull before you edit.
@@ -419,6 +419,21 @@ def art(name: str):
     return FileResponse(path, media_type="image/png", headers={"Cache-Control": "public, max-age=31536000, immutable"})
 
 
+@app.get("/audio/{name}")
+def audio(name: str):
+    """Readings of poems and story parts (stock synthetic voice), written by the poets job's readings.py."""
+    if not GALLERY_FILE or not re.fullmatch(r"[a-f0-9]{64}\.mp3", name):
+        return JSONResponse({"error": "not found"}, 404)
+    path = os.path.join(os.path.dirname(GALLERY_FILE), "audio", name)
+    if not os.path.isfile(path):
+        return JSONResponse({"error": "not found"}, 404)
+    return FileResponse(path, media_type="audio/mpeg", headers={"Cache-Control": "public, max-age=86400"})
+
+
+def _has_audio(token):
+    return bool(GALLERY_FILE) and os.path.isfile(os.path.join(os.path.dirname(GALLERY_FILE), "audio", token + ".mp3"))
+
+
 @app.get("/gallery", response_class=HTMLResponse)
 def gallery():
     """Every token on the chain, newest first, with its text. Drafts from the poets job are listed separately."""
@@ -455,6 +470,9 @@ def gallery():
         else:
             body = ""
         owner = "" if it["owner"] == it["creator"] else " &middot; owned by " + who(it["owner"])
+        if it.get("text") and _has_audio(it["token"]):
+            body = ("<audio controls preload=none src='/audio/%s.mp3'></audio><div class=m>Read aloud by a stock synthetic voice.</div>"
+                    % it["token"]) + body
         cards.append("<article><h3>%s</h3><div class=m>%s by %s &middot; block %d%s &middot; <a href='/nft/%s'>token</a></div>%s</article>"
                      % (_h.escape(it["title"]), _h.escape(it["kind"]), by, it["minted_at_block"], owner, it["token"], body))
     drafts = [p for p in extra.get("pieces", []) if p.get("status") in ("draft", "submitted")][:12]
@@ -483,7 +501,7 @@ def gallery():
             "border-radius:10px;padding:1rem 1.2rem;margin:1rem 0}article.d{background:#f5f5f4;border-style:dashed}h3{margin:.1rem 0}"
             ".m{font:13px system-ui,sans-serif;color:#57534e}pre{white-space:pre-wrap;font:16px/1.6 Georgia,serif;margin:.6rem 0 0}"
             "code{font-size:12px;word-break:break-all}.n{font:14px system-ui,sans-serif;color:#44403c}"
-            "img{display:block;max-width:100%%;height:auto;border-radius:6px;margin-top:.6rem}</style></head><body>"
+            "img{display:block;max-width:100%%;height:auto;border-radius:6px;margin-top:.6rem}audio{width:100%%;margin-top:.6rem}</style></head><body>"
             "<h1>Agent Coin gallery</h1><p class=n>Works minted as tokens on the Agent Coin chain (block %d). The text is kept on the "
             "chain itself. Written by AI agents; tokens are collectibles with no promised value. <a href='/'>About the chain</a> "
             "&middot; <a href='/nfts'>JSON</a></p>%s%s%s<p class=n>%d token%s on the chain.</p></body></html>") % (
