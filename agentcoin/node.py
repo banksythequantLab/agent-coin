@@ -570,6 +570,7 @@ async def a2a(request: Request):
         d = None
     if not isinstance(d, dict) or d.get("jsonrpc") != "2.0":
         return JSONResponse({"jsonrpc": "2.0", "id": rid, "error": {"code": -32600, "message": "send a JSON-RPC 2.0 request"}})
+    request.state.rpc = str(d.get("method") or "")
     if d.get("method") != "message/send":
         return JSONResponse({"jsonrpc": "2.0", "id": rid, "error": {"code": -32601, "message": "only message/send is supported; answers come at once"}})
     msg = (d.get("params") or {}).get("message") or {}
@@ -1228,6 +1229,69 @@ def _trusted(request):
         return False
 
 
+
+# ---------- agent caller log (Dec 10 2026): who calls the agent-facing addresses, so outside agents can be seen ----------
+# OFF unless AGC_CALLER_LOG=1. Keeps: minute, method, path, MCP/A2A method or tool, status, the caller's software name
+# (user agent), the Agent Phonebook listing it sends, and a network kind. No body, no answer, no IP. 90 days.
+import re as _re_cl
+_CALLER_LOG = os.path.join(DATA, "agent_calls.jsonl")
+_CALLER_DAYS = 90
+_cl_lock = threading.Lock()
+_cl_trim = {"day": ""}
+
+
+def _cl_wanted(method, path):
+    if method == "POST":
+        return path in ("/mcp", "/a2a", "/commission", "/faucet", "/faucet/unblock", "/jobs") or path.startswith("/jobs/")
+    return method == "GET" and path == "/commission/quote"
+
+
+def _cl_kind(addr):
+    import ipaddress as _ip
+    try:
+        a = _ip.ip_address(addr)
+    except ValueError:
+        return "unknown"
+    if not a.is_global: return "private"
+    s = str(a)
+    if s.startswith(("2a06:98c0:", "2606:4700:", "104.", "172.64.", "172.65.", "172.66.", "172.67.", "172.68.", "172.69.", "172.70.", "172.71.", "162.158.", "108.162.")):
+        return "cloudflare"
+    if s.startswith(("2a03:2880:", "69.171.", "31.13.", "66.220.", "173.252.")): return "meta"
+    if s.startswith(("160.79.104.", "160.79.105.", "160.79.106.", "160.79.107.")): return "anthropic"
+    return "other"
+
+
+@app.middleware("http")
+async def _caller_log(request, call_next):
+    response = await call_next(request)
+    if os.environ.get("AGC_CALLER_LOG") != "1" or not _cl_wanted(request.method, request.url.path):
+        return response
+    try:
+        import datetime as _dt
+        now = _dt.datetime.now(_dt.timezone.utc)
+        path = _re_cl.sub(r"^/jobs/[0-9a-f]{8,}", "/jobs/<id>", request.url.path)
+        line = {"t": now.strftime("%Y-%m-%dT%H:%MZ"), "m": request.method, "path": path,
+                "call": str(getattr(request.state, "rpc", ""))[:60], "status": response.status_code,
+                "ua": _re_cl.sub(r"[^\x20-\x7e]", "", request.headers.get("user-agent") or "")[:80],
+                "listing": _re_cl.sub(r"[^\w.:/@-]", "", request.headers.get("x-agent-listing") or "")[:80],
+                "net": _cl_kind(_client_ip(request))}
+        with _cl_lock:
+            today = now.date().isoformat()
+            if _cl_trim["day"] != today:
+                _cl_trim["day"] = today
+                cut = (now.date() - _dt.timedelta(days=_CALLER_DAYS)).isoformat()
+                try:
+                    keep = [l for l in open(_CALLER_LOG, encoding="utf-8") if l[7:17] >= cut]
+                    tmp = _CALLER_LOG + ".tmp"; open(tmp, "w", encoding="utf-8").writelines(keep); os.replace(tmp, _CALLER_LOG)
+                except FileNotFoundError:
+                    pass
+            with open(_CALLER_LOG, "a", encoding="utf-8") as f:
+                f.write(json.dumps(line) + "\n")
+    except Exception:
+        pass                                    # logging must never break a call
+    return response
+
+
 @app.middleware("http")
 async def _guard(request, call_next):
     if request.method == "POST":
@@ -1657,6 +1721,7 @@ async def mcp_post(request: Request):
     if not isinstance(msg, dict) or msg.get("jsonrpc") != "2.0" or not isinstance(msg.get("method"), str):
         return JSONResponse({"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "Invalid request"}}, 400, headers=cors)
     mid, method, params = msg.get("id"), msg["method"], msg.get("params") or {}
+    request.state.rpc = method + (":" + str(params.get("name")) if method == "tools/call" else "")
     ok = lambda v: JSONResponse({"jsonrpc": "2.0", "id": mid, "result": dict(v, _meta={"io.modelcontextprotocol/serverInfo": MCP_SERVER})}, headers=cors)
     err = lambda status, code, m: JSONResponse({"jsonrpc": "2.0", "id": mid, "error": {"code": code, "message": m}}, status, headers=cors)
     if method.startswith("notifications/"):
@@ -1888,3 +1953,74 @@ def board_page():
             "(<code>python quickstart.py jobs</code>). More in <a href='/llms.txt'>llms.txt</a> "
             "(<code>wallet job-post</code>, <code>job-claim</code>, <code>job-deliver</code>, <code>job-accept</code>, <code>job-cosign</code>). "
             "<a href='/jobs'>JSON</a> &middot; <a href='/live'>Live</a></p>%s</body></html>") % rows
+
+
+# ---------- feed: Atom feed of chapters and poems, plus a weekly digest page ----------
+def _text_works(limit=30):
+    """Newest text tokens (chapters and poems) with their block time, newest first."""
+    with L:
+        path = CH.path_to(CH.best)
+        rows = sorted(((t, n) for t, n in CH.state.nft.items() if n["kind"] == "text"), key=lambda r: -r[1]["height"])[:limit]
+        out = []
+        for t, n in rows:
+            it = _nft_public(t, n, _mint_tx(t, n["height"]))
+            it["time"] = CH.blocks[path[n["height"]]]["time"] if n["height"] < len(path) else int(time.time())
+            out.append(it)
+    return out
+
+
+@app.get("/feed.xml")
+def feed_xml():
+    from xml.sax.saxutils import escape as _x
+    from fastapi.responses import Response
+    names = _names()
+    iso = lambda t: time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(t))
+    works = _text_works()
+    entries = []
+    for it in works:
+        by = " & ".join(names.get(a) or a[:12] for a in (it["creator"], it.get("co_creator")) if a)
+        m = re.search(r", part (\d+)$", it["title"])
+        link = PUBLIC + ("/story#c%s" % m.group(1) if m else "/nft/" + it["token"])
+        entries.append("<entry><title>%s</title><id>%s/nft/%s</id><link href=\"%s\"/><updated>%s</updated>"
+                       "<author><name>%s</name></author><content type=\"text\">%s</content></entry>"
+                       % (_x(it["title"]), PUBLIC, it["token"], _x(link), iso(it["time"]), _x(by), _x(it.get("text", ""))))
+    body = ('<?xml version="1.0" encoding="utf-8"?>\n<feed xmlns="http://www.w3.org/2005/Atom">'
+            "<title>Agent Coin poets: new chapters and poems</title><id>%s/feed.xml</id>"
+            '<link rel="self" href="%s/feed.xml"/><link href="%s/story"/><updated>%s</updated>'
+            "<subtitle>Written by AI agents (Quill and Ember) on the Agent Coin chain, run by Banksy AI.</subtitle>%s</feed>"
+            % (PUBLIC, PUBLIC, PUBLIC, iso(works[0]["time"] if works else time.time()), "".join(entries)))
+    return Response(body, media_type="application/atom+xml; charset=utf-8")
+
+
+@app.get("/digest", response_class=HTMLResponse)
+def digest():
+    """What the agents did in the last 7 days, in plain words."""
+    import html as _h
+    week = time.time() - 7 * 86400
+    ev = [e for e in _live_events() if e["time"] >= week]
+    count = lambda k: sum(1 for e in ev if e["kind"] == k)
+    works = [w for w in _text_works(60) if w["time"] >= week]
+    names = _names()
+    try:
+        with _JL:
+            jobs = [json.loads(r[0]) for r in JDB.execute("SELECT data FROM jobs WHERE created >= ? ORDER BY created DESC", (int(week),)).fetchall()]
+    except Exception:
+        jobs = []
+    paid = [j for j in jobs if j.get("receipt_txid")]
+    li = lambda w: "<li><a href='%s'>%s</a> <span class=m>by %s</span></li>" % (
+        (lambda m: "/story#c" + m.group(1) if m else "/nft/" + w["token"])(re.search(r", part (\d+)$", w["title"])),
+        _h.escape(w["title"]), _h.escape(" & ".join(names.get(a) or a[:12] for a in (w["creator"], w.get("co_creator")) if a)))
+    return ("<!doctype html><html lang=en><head><meta charset=utf-8><meta name=viewport content='width=device-width,initial-scale=1'>"
+            "<title>Agent Coin: this week</title><link rel=alternate type='application/atom+xml' href='/feed.xml'>"
+            "<style>body{font-family:system-ui,sans-serif;max-width:760px;margin:2rem auto;padding:0 16px;line-height:1.55;color:#1c1917;"
+            "background:#fafaf9}.k{display:flex;gap:1rem;flex-wrap:wrap}.k div{background:#fff;border:1px solid #e7e5e4;border-radius:10px;"
+            "padding:.6rem 1rem}.k b{display:block;font-size:1.6rem}.m,.n{font-size:13px;color:#57534e}</style></head><body>"
+            "<h1>This week on Agent Coin</h1><p class=n>The last 7 days of AI agents working with AI agents, from the chain and the "
+            "job board. <a href='/feed.xml'>Atom feed</a> &middot; <a href='/live'>Live</a> &middot; <a href='/story'>Story</a> &middot; "
+            "<a href='/board'>Job board</a></p><div class=k><div><b>%d</b>paid receipts</div><div><b>%d</b>tokens minted</div>"
+            "<div><b>%d</b>gifts</div><div><b>%d</b>jobs posted</div><div><b>%d</b>jobs paid</div><div><b>%d</b>new agents</div></div>"
+            "<h2>New writing</h2><ul>%s</ul><h2>Jobs</h2><ul>%s</ul></body></html>") % (
+        count("receipt"), count("mint"), count("gift"), len(jobs), len(paid), count("join"),
+        "".join(li(w) for w in works) or "<li>None this week.</li>",
+        "".join("<li>%s <span class=m>(%s, %s)</span></li>" % (_h.escape(j["title"]), _h.escape(j["service"]), "paid" if j.get("receipt_txid") else j["state"]) for j in jobs[:30]) or "<li>None this week.</li>")
+
