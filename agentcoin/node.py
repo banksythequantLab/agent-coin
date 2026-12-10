@@ -1820,7 +1820,7 @@ async def jobs_step(jid: str, step: str, request: Request):
         j.update(state="delivered", delivery=rec)
     elif step == "accept":
         tx = rec.get("tx") if isinstance(rec, dict) else None
-        if j["state"] != "delivered" or not isinstance(tx, dict) or tx.get("type") != "work":
+        if j["state"] not in ("delivered", "accepted") or not isinstance(tx, dict) or tx.get("type") != "work":
             return _jerr("the requester accepts a delivered job by sending its signed work request (wallet job-accept)")
         if tx.get("from") != j["post"]["from"] or tx.get("worker") != j["claim"]["from"] or tx.get("job") != jid or tx.get("service") != j["service"]:
             return _jerr("the work request must be from the requester, to the worker, for this job id and service")

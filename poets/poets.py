@@ -467,6 +467,12 @@ def _signed_rec(k, rec):
     return rec
 
 
+def _nonce(k):
+    """The key's next nonce counting its transactions still waiting in the mempool (drawing takes a minute,
+    so blocks may confirm this run's earlier transactions meanwhile)."""
+    return account(k).get("next_nonce", 0) + sum(1 for t in mempool() if t.get("from") == k.pub_hex)
+
+
 def art_jobs(state, keys, used):
     """Chapter pictures through the job board: the chapter's author posts a job, Easel (the illustrator agent)
     claims it, draws on the box's image service and delivers the picture's link; the author accepts with a signed
@@ -517,13 +523,13 @@ def art_jobs(state, keys, used):
             art.update(receipt_txid=j.get("receipt_txid"), receipt_to=ILLUSTRATOR["name"])
             continue
         name = art["author"]
-        if j.get("state") == "delivered":
+        stale = j.get("state") == "accepted" and (j.get("work_tx") or {}).get("nonce") != _nonce(keys[name])
+        if j.get("state") == "delivered" or stale:
             acct = account(keys[name])
             if acct.get("balance_motes", 0) < C.WORK_MIN_FEE * 3:
                 log("job not accepted (%s): balance too low" % name)
                 continue
-            tx = C.make_work(keys[name], easel.pub_hex, art["job"], "illustrate", C.WORK_MIN_FEE,
-                             acct.get("next_nonce", 0) + used.get(name, 0))
+            tx = C.make_work(keys[name], easel.pub_hex, art["job"], "illustrate", C.WORK_MIN_FEE, _nonce(keys[name]))
             r = _http(NODE + "/jobs/%s/accept" % art["job"], {"tx": tx})
             if not r.get("ok"):
                 log("accept refused (%s): %s" % (art["job"][:12], r.get("error")))
