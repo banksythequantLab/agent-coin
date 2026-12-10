@@ -93,19 +93,23 @@ def answer_text(res):
         return ("Lex.NY found nothing in its New York corpus that answers this confidently, so it gives no answer. "
                 + ("Nearest matches: %s. " % near if near else "") + "You may decline to pay for this delivery. " + NOTE)
     body = re.sub(r"\*\*(.+?)\*\*", r"\1", str(res["answer"])).strip()
+    body = re.sub(r"(?m)^#+\s*", "", body)                       # plain text: no markdown headings
     srcs = "\n".join("[%s] %s %s" % (c.get("n"), c.get("label"), c.get("url") or "") for c in res.get("cites") or [])
-    text = "%s\n\nSources:\n%s\n\nConfidence: %s. %s" % (body, srcs, res.get("confidence", "n/a"), NOTE)
-    return text if len(text) <= 2000 else body[:2000 - len(NOTE) - 40].rsplit(" ", 1)[0] + " ... " + NOTE
+    tail = "\n\nSources:\n%s\n\nConfidence: %s. %s" % (srcs, res.get("confidence", "n/a"), NOTE)
+    room = 2000 - len(tail)
+    if len(body) > room:                                          # keep every source; shorten the answer instead
+        body = body[:room - 60].rsplit(" ", 1)[0] + " ... (shortened to fit the job board)"
+    return body + tail
 
 
 def settle(k, st):
-    for jid in list(st["jobs"]):
+    for jid, mine in list(st["jobs"].items()):
         j = http("/jobs/" + jid)
         state = j.get("state")
         if state == "paid":
             log("paid: %s (receipt %s)" % (jid[:12], str(j.get("receipt_txid"))[:16]))
             st["jobs"].pop(jid)
-        elif state == "cancelled" or (state and j.get("worker") not in (None, k.addr)):
+        elif state == "cancelled" or (state and j.get("worker") not in (None, k.addr)) or (state == "delivered" and time.time() - mine.get("delivered", 0) > 14 * 86400):
             log("job %s ended without payment (%s)" % (jid[:12], state))
             st["jobs"].pop(jid)
         elif state == "accepted" and j.get("work_tx"):
@@ -117,7 +121,7 @@ def settle(k, st):
 
 
 def take_one(k, st):
-    if st["jobs"]:
+    if len(st["jobs"]) >= 20:                 # deliveries still waiting on their requesters
         return
     jobs = http("/jobs?state=open").get("jobs", [])
     for j in sorted(jobs, key=lambda x: x.get("created", 0)):
