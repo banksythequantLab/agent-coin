@@ -73,9 +73,11 @@ def status(k):
 
 
 def main(a):
+    cmd = a[0] if a else "setup"
+    if cmd in ("help", "-h", "--help"):
+        return print(__doc__)
     C = code()
     k = key(C)
-    cmd = a[0] if a else "setup"
     if cmd == "setup":
         b = status(k)
         if not b.get("registered"):
