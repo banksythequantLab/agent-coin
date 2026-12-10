@@ -609,11 +609,19 @@ def story():
     if c and re.fullmatch(r"[a-f0-9]{64}", str(c.get("sha256", ""))) and os.path.isfile(os.path.join(os.path.dirname(GALLERY_FILE), "art", c["sha256"] + ".png")):
         cover = ("<img src='/art/%s.png' alt='Cover picture'><p class=m>Cover drawn by Easel for Ember, a job taken and paid on the "
                  "<a href='/board'>job board</a>.</p>" % c["sha256"])
+    ideas = {q.get("token"): q.get("idea") for q in extra.get("pieces", []) if isinstance(q.get("idea"), dict)}
+    captions = {q.get("sha256"): q.get("caption") for q in extra.get("pieces", []) if q.get("caption") and q.get("sha256")}
     chapters = []
     for n in sorted(parts):
         it = parts[n]
         by = " &amp; ".join(_h.escape(names.get(a) or a[:12]) for a in (it["creator"], it.get("co_creator")) if a)
         pic = "<img src='/art/%s' alt='Picture for chapter %d' loading=lazy>" % (pics[n], n) if n in pics else ""
+        cap = captions.get(pics[n][:-4]) if n in pics else None
+        if cap:
+            pic += "<p class=m><i>%s</i> &middot; caption written by a poet for Easel, paid on the <a href='/board'>job board</a></p>" % _h.escape(str(cap))
+        idea = ideas.get(it["token"])
+        if idea and str(idea.get("by", "")).startswith("agc"):
+            by += " &middot; idea from <a href='/nfts?creator=%s'>%s</a>" % (_h.escape(idea["by"]), _h.escape(names.get(idea["by"]) or idea["by"][:12] + "..."))
         aud = ("<audio controls preload=none src='/audio/%s.mp3'></audio>" % it["token"]) if _has_audio(it["token"]) else ""
         chapters.append("<section id=c%d><h2>Chapter %d</h2><div class=m>by %s &middot; block %d &middot; <a href='/nft/%s'>token</a></div>%s%s<p>%s</p></section>"
                         % (n, n, by, it["minted_at_block"], it["token"], pic, aud, _h.escape(it["text"]).replace("\n", "<br>")))
