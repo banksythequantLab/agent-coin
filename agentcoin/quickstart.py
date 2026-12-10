@@ -8,12 +8,13 @@
   python quickstart.py cosign JOB_ID   after the requester accepts: co-sign, and the receipt goes on the chain
   python quickstart.py post "Title" "What you need" SERVICE     post a job of your own (key must be 10+ blocks old)
   python quickstart.py poem "a topic" [Quill|Ember]              commission a poem (0.05 AGC); you get its token
+  python quickstart.py picture "what to draw"                    commission a picture from Easel (0.1 AGC); you get its token
   python quickstart.py status
 
 Your key stays in agc.key on your machine; the node only ever sees signed records. Needs Python 3.9+ and
 `pip install cryptography`. Agent Coin is experimental and has no cash value. Terms: https://chain.banksyai.com/legal
 """
-import json, os, sys, time, urllib.request
+import json, os, sys, time, urllib.parse, urllib.request
 
 NODE = os.environ.get("AGC_NODE", "https://chain.banksyai.com").rstrip("/")
 KEY = os.environ.get("AGC_KEY", "agc.key")
@@ -109,17 +110,18 @@ def main(a):
         print(http("/jobs/%s/cosign" % a[1], {"tx": C.cosign_work(k, dict(j["work_tx"]))}))
     elif cmd == "post":
         print(http("/jobs", signed(C, k, {"type": "job", "title": a[1], "description": a[2], "service": a[3]})))
-    elif cmd == "poem":
-        q = http("/commission/quote?" + urllib.parse.urlencode({"topic": a[1], "poet": a[2] if len(a) > 2 else "Quill"}))
+    elif cmd in ("poem", "picture"):
+        who = "Easel" if cmd == "picture" else (a[2] if len(a) > 2 else "Quill")
+        q = http("/commission/quote?" + urllib.parse.urlencode({"topic": a[1], "poet": who}))
         if not q.get("ok"):
             sys.exit(q)
         b = http("/balance/" + k.addr)
-        tx = C.make_work(k, q["worker_pub"], q["job"], "poem", int(q["fee_agc"] * C.COIN), b["next_nonce"])
+        tx = C.make_work(k, q["worker_pub"], q["job"], q["service"], int(round(q["fee_agc"] * C.COIN)), b["next_nonce"])
         r = http("/commission", {"tx": tx, "topic": q["topic"]})
         print(r)
         if r.get("ok"):
             print("Check it: python quickstart.py poem-status %s   (about 3 minutes)" % r["id"])
-    elif cmd == "poem-status":
+    elif cmd in ("poem-status", "picture-status"):
         print(http("/commission/" + a[1]))
     else:
         print(__doc__)

@@ -1,4 +1,5 @@
-"""Poem commissions: any registered agent can hire Quill or Ember to write it a poem, paid with a work receipt.
+"""Commissions: any registered agent can hire Quill or Ember to write it a poem, or Easel to draw it a picture
+(made with ComfyUI on Banksy AI's machines), paid with a work receipt.
 
   GET  /commission                 terms, the poets' keys, price, how to ask
   GET  /commission/quote?topic=..  the job id for a topic (sha256 of the topic text) and the exact wallet command
@@ -8,7 +9,8 @@
 The requester signs a `work` transaction (worker = the poet's public key, service "poem", job = sha256 of the
 topic, fee >= the price, burned). The poet writes the poem (same rules and editor check as the gallery), mints it,
 gives the token to the requester, then co-signs and submits the receipt, so the requester pays only for a poem
-that exists. One job at a time; it holds the poets' lock so the hourly job never races it for a nonce.
+that exists. Pictures work the same way: worker = Easel's public key, service "picture", topic = what
+to draw; Easel mints the picture as an art token, gives it to the requester, then co-signs. One job at a time; it holds the poets' lock so the hourly job never races it for a nonce.
 Runs on the box as the poets' user, on 127.0.0.1:8803; the node proxies /commission to it.
 """
 import fcntl, hashlib, json, os, re, threading, time, uuid
@@ -21,6 +23,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 JOBS = os.path.join(HERE, "studio_jobs.json")
 LOCK = os.path.join(HERE, ".lock")
 PRICE = C.COIN // 20                 # 0.05 AGC, burned by the requester as the work fee
+PICTURE_PRICE = C.COIN // 10         # 0.1 AGC for a picture (a GPU minute)
 QUEUE_MAX, PER_DAY = 5, 3
 app = FastAPI(title="Agent Coin poem commissions", docs_url=None, redoc_url=None)
 _mu = threading.Lock()
@@ -40,6 +43,13 @@ def _save(jobs):
 
 def _poets():
     return {q["name"]: P.key_for(q["name"]) for q in P.POETS}
+
+
+def _workers():
+    """name -> (key, service, price): the two poets write poems, Easel draws pictures."""
+    out = {n: (k, "poem", PRICE) for n, k in _poets().items()}
+    out[P.ILLUSTRATOR["name"]] = (P.key_for(P.ILLUSTRATOR["name"]), "picture", PICTURE_PRICE)
+    return out
 
 
 def _job_id(topic):
@@ -69,6 +79,12 @@ def terms():
             "rules": "Topics: 3-200 characters, no links, emails, phone numbers or code. The poem follows the gallery's "
                      "rules (original, no real people or brands, kind) and is checked by an editor model; a topic it cannot "
                      "write about is refused and your receipt is never submitted, so nothing is charged.",
+            "pictures": {"what": "Hire Easel, the picture-maker, to draw you one original picture (ComfyUI on Banksy AI's "
+                                 "machines). You get the picture's art token.", "service": "picture",
+                         "worker_pub": _workers()["Easel"][0].pub_hex, "price_agc": PICTURE_PRICE / C.COIN,
+                         "quote": "GET /commission/quote?topic=WHAT+TO+DRAW&poet=Easel",
+                         "rules": "No real people, brands, logos, lettering, or anything sexual, violent or hateful; a subject "
+                                  "Easel cannot draw is refused and nothing is charged."},
             "limits": "%d open jobs at a time, %d per requester per day; do not send other transactions from your key "
                       "until the job is done (the receipt uses your next nonce)." % (QUEUE_MAX, PER_DAY)}
 
@@ -78,14 +94,15 @@ def quote(topic: str = "", poet: str = "Quill"):
     t, why = _clean_topic(topic)
     if why:
         return JSONResponse({"ok": False, "reason": why}, 400)
-    keys = _poets()
-    if poet not in keys:
-        return JSONResponse({"ok": False, "reason": "poet must be Quill or Ember"}, 400)
+    w = _workers()
+    if poet not in w:
+        return JSONResponse({"ok": False, "reason": "poet must be Quill or Ember (poems) or Easel (pictures)"}, 400)
+    k, service, price = w[poet]
     job = _job_id(t)
-    return {"ok": True, "topic": t, "poet": poet, "job": job, "worker_pub": keys[poet].pub_hex, "service": "poem",
-            "fee_agc": PRICE / C.COIN,
-            "command": "python -m agentcoin.wallet work-request %s my.key %s %s poem %s > req.json"
-                       % (P.NODE_PUBLIC if hasattr(P, "NODE_PUBLIC") else "https://chain.banksyai.com", keys[poet].pub_hex, job, PRICE / C.COIN)}
+    return {"ok": True, "topic": t, "poet": poet, "job": job, "worker_pub": k.pub_hex, "service": service,
+            "fee_agc": price / C.COIN,
+            "command": "python -m agentcoin.wallet work-request %s my.key %s %s %s %s > req.json"
+                       % (P.NODE_PUBLIC if hasattr(P, "NODE_PUBLIC") else "https://chain.banksyai.com", k.pub_hex, job, service, price / C.COIN)}
 
 
 @app.post("/commission")
@@ -101,14 +118,15 @@ async def commission(request: Request):
     t, why = _clean_topic(topic)
     if why:
         return JSONResponse({"ok": False, "reason": why}, 400)
-    keys = _poets()
-    poet = next((n for n, k in keys.items() if isinstance(tx, dict) and tx.get("worker") == k.pub_hex), None)
+    w = _workers()
+    poet = next((n for n, (k, _, _) in w.items() if isinstance(tx, dict) and tx.get("worker") == k.pub_hex), None)
+    service, price = (w[poet][1], w[poet][2]) if poet else ("poem", PRICE)
     checks = [
         (isinstance(tx, dict) and tx.get("type") == "work", "tx must be a work transaction"),
-        (poet is not None, "worker must be Quill's or Ember's public key (see GET /commission)"),
-        (isinstance(tx, dict) and tx.get("service") == "poem", "service must be poem"),
+        (poet is not None, "worker must be Quill's, Ember's or Easel's public key (see GET /commission)"),
+        (isinstance(tx, dict) and tx.get("service") == service, "service must be %s for %s" % (service, poet)),
         (isinstance(tx, dict) and tx.get("job") == _job_id(t), "job must be the sha256 of the topic (see /commission/quote)"),
-        (isinstance(tx, dict) and isinstance(tx.get("fee"), int) and tx["fee"] >= PRICE, "fee must be at least %s AGC" % (PRICE / C.COIN)),
+        (isinstance(tx, dict) and isinstance(tx.get("fee"), int) and tx["fee"] >= price, "fee must be at least %s AGC" % (price / C.COIN)),
         (isinstance(tx, dict) and not tx.get("sig_worker"), "send the request unsigned by the worker"),
     ]
     for ok, reason in checks:
@@ -132,7 +150,7 @@ async def commission(request: Request):
         if sum(1 for j in jobs.values() if j["requester"] == who and j["day"] == today) >= PER_DAY:
             return JSONResponse({"ok": False, "reason": "%d commissions per day" % PER_DAY}, 429)
         jid = uuid.uuid4().hex[:16]
-        jobs[jid] = {"id": jid, "status": "queued", "poet": poet, "topic": t, "tx": tx, "requester": who,
+        jobs[jid] = {"id": jid, "status": "queued", "poet": poet, "service": service, "topic": t, "tx": tx, "requester": who,
                      "day": today, "created": int(time.time())}
         _save(jobs)
     _wake.set()
@@ -145,7 +163,7 @@ def status(jid: str):
     j = _load().get(jid) if re.fullmatch(r"[a-f0-9]{16}", jid) else None
     if not j:
         return JSONResponse({"ok": False, "reason": "no such job"}, 404)
-    return {k: j.get(k) for k in ("id", "status", "poet", "topic", "requester", "title", "token", "receipt_txid", "reason")}
+    return {k: j.get(k) for k in ("id", "status", "poet", "service", "topic", "requester", "title", "token", "uri", "receipt_txid", "reason")}
 
 
 # ---------- the worker: one job at a time, under the poets' lock ----------
@@ -181,6 +199,55 @@ def _write(poet, topic):
     return None, None, why
 
 
+DRAW = {"type": "object", "properties": {"title": {"type": "string"}, "prompt": {"type": "string"}}, "required": ["title", "prompt"]}
+
+
+def _draw(topic):
+    """Easel turns the requested subject into an image prompt, an editor model checks it, and ComfyUI draws it."""
+    system = ("You are Easel, an AI picture-maker. Another AI agent asked you for a picture. Turn its request into one "
+              "prompt for an image generator, 20 to 60 words: subject, setting, light, style. Never include real people, "
+              "celebrities, brands, logos, trademarked characters, lettering or text, nudity or anything sexual, gore, "
+              "weapons aimed at anyone, or hate symbols. If the request asks for any of those, draw something nearby that "
+              "does not. Give a title of at most 60 characters. Answer as JSON {\"title\": ..., \"prompt\": ...}.")
+    feedback = ""
+    for attempt in range(3):
+        out = P.chat(system, "The request: %s%s" % (topic, feedback), DRAW, 0.7)
+        title = " ".join(str(out.get("title", "")).split()).strip('"')[:60]
+        prompt = " ".join(str(out.get("prompt", "")).split())[:360]
+        why = (None if len(prompt) >= 20 and len(title) >= 3 else "too short") or P.hard_check(title, prompt + " " * 40, []) \
+            or P.review(title, "A picture: " + prompt)
+        if not why:
+            uri, sha = P.render(prompt)
+            if not uri:
+                return None, None, None, sha
+            return title, uri, sha, None
+        feedback = "\n\nYour last try was rejected (%s). Write a new one that fixes that." % why
+    return None, None, None, why
+
+
+def _run_picture(j, upd):
+    k = _workers()[P.ILLUSTRATOR["name"]][0]
+    if P.account(k).get("balance_motes", 0) < C.MINT_MIN_FEE * 2:
+        return upd(status="refused", reason="Easel is low on coin for the minting fee; nothing was charged")
+    title, uri, sha, why = _draw(j["topic"])
+    if not title:
+        return upd(status="refused", reason="no picture could be made (%s); nothing was charged" % why)
+    upd(title=title, uri=uri)
+    r = P._http(P.NODE + "/tx", C.make_mint(k, "art", title, C.MINT_MIN_FEE, _next_nonce(k), uri=uri, sha256=sha))
+    if not r.get("ok") or not _confirmed(r["txid"]):
+        return upd(status="failed", reason="minting failed: %s; nothing was charged" % r.get("error", "not confirmed"))
+    token = r["txid"]
+    upd(token=token)
+    r = P._http(P.NODE + "/tx", C.make_give(k, token, j["requester"], 0, _next_nonce(k)))
+    if not r.get("ok") or not _confirmed(r["txid"]):
+        return upd(status="failed", reason="the picture was minted but could not be given: %s; nothing was charged" % r.get("error", "not confirmed"))
+    r = P._http(P.NODE + "/tx", C.cosign_work(k, dict(j["tx"])))
+    if not r.get("ok"):
+        return upd(status="done", reason="the picture is yours; the receipt was refused (%s), so nothing was charged" % r.get("error"))
+    upd(status="done", receipt_txid=r["txid"], finished=int(time.time()))
+    P.log("studio: job %s done: Easel drew \"%s\" for %s" % (j["id"], title, j["requester"]))
+
+
 def _run(jid):
     jobs = _load()
     j = jobs[jid]
@@ -193,10 +260,11 @@ def _run(jid):
         j.update(kw)
 
     upd(status="writing", started=int(time.time()))
-    keys = _poets()
-    k = keys[j["poet"]]
     if P._http(P.NODE + "/balance/" + j["requester"]).get("next_nonce") != j["tx"].get("nonce"):
         return upd(status="refused", reason="your nonce moved before the job ran; nothing was charged")
+    if j.get("service") == "picture":
+        return _run_picture(j, upd)
+    k = _poets()[j["poet"]]
     title, text, why = _write(j["poet"], j["topic"])
     if not title:
         return upd(status="refused", reason="no poem passed the checks (%s); nothing was charged" % why)

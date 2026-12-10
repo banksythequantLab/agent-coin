@@ -271,6 +271,38 @@ def illustrate(part):
             "sha256": digest, "for": part["n"], "status": "draft", "written_at": int(time.time())}
 
 
+def render(prompt, shape="square"):
+    """Draw one picture for a finished prompt on the image service (Johnson's GPU first, else the box).
+    Keeps the file in public/art/<sha256>.png and returns (uri, sha256), or (None, reason)."""
+    hdr = {"content-type": "application/json", "user-agent": "agc-poets/1", "origin": IMG_ORIGIN}
+    try:
+        req = urllib.request.Request(IMG_API + "/v1/image/generate", json.dumps({"prompt": prompt[:395], "shape": shape}).encode(), hdr)
+        job = json.loads(urllib.request.urlopen(req, timeout=30).read())
+        if not job.get("ok") or not job.get("job"):
+            return None, "image service: %s" % job.get("reason")
+        r = {}
+        for _ in range(60):
+            time.sleep(5)
+            r = json.loads(urllib.request.urlopen(urllib.request.Request(IMG_API + "/v1/image/job/" + job["job"], headers=hdr), timeout=30).read())
+            if not r.get("pending"):
+                break
+        if not r.get("ok") or not r.get("imageUrl"):
+            return None, "image failed: %s" % r.get("reason")
+        name = r["imageUrl"].rsplit("/", 1)[-1]
+        data = urllib.request.urlopen(urllib.request.Request(IMG_API + "/v1/image/file/" + name, headers=hdr), timeout=60).read()
+    except (urllib.error.URLError, OSError, ValueError) as e:
+        return None, "image error: %s" % e
+    if not data.startswith(b"\x89PNG"):
+        return None, "the image service did not return a PNG"
+    digest = C.sha(data)
+    os.makedirs(ART, mode=0o755, exist_ok=True)
+    path = os.path.join(ART, digest + ".png")
+    with open(path, "wb") as f:
+        f.write(data)
+    os.chmod(path, 0o644)
+    return ART_BASE + digest + ".png", digest
+
+
 # ---------- minting ----------
 def settle(state):
     """Mark submitted pieces as minted once their transaction is in a block (GET /tx, which every node version has).

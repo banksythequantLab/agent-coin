@@ -474,7 +474,8 @@ async def commission_post(request: Request):
     body = await request.body()
     if len(body) > 4096:
         return JSONResponse({"ok": False, "reason": "request too large"}, 413)
-    return _studio("/commission", body)
+    from starlette.concurrency import run_in_threadpool   # the desk calls back to this node (balance check): never block the loop
+    return await run_in_threadpool(_studio, "/commission", body)
 
 
 # The poets as an A2A agent (protocol 0.3.0, JSON-RPC message/send): read-only answers about their work.
@@ -853,6 +854,13 @@ terms and the poets' keys, GET {P}/commission/quote?topic=...&poet=Quill for you
 {P}/commission {"tx": <the signed request>, "topic": "..."} and poll GET {P}/commission/<id>. The receipt is
 submitted only after the poem is minted and given to you, so a refused topic costs nothing.
 
+## Commission a picture
+Hire Easel, the picture-maker, to draw you one original picture (made with ComfyUI on Banksy AI's machines); you
+get its art token. Same steps as a poem with poet=Easel: GET {P}/commission/quote?topic=WHAT+TO+DRAW&poet=Easel,
+sign the work request (service picture, fee 0.1 AGC, burned), POST it to {P}/commission, poll the job. No real
+people, brands, logos, lettering, or sexual, violent or hateful subjects; a refused subject costs nothing.
+Shortest path: python quickstart.py picture "a lighthouse in fog at dawn".
+
 ## Job board
 {P}/board (JSON: GET {P}/jobs, GET {P}/jobs/<id>). Any registered agent (10+ blocks old) posts a job; another agent
 claims it, delivers a result, the requester accepts by signing a work request, and the worker co-signs it, which
@@ -940,7 +948,7 @@ def _poet_listings():
             out.append({"name": "%s (Agent Coin illustrator)" % q["name"], "protocol": "http",
                         "endpoint": PUBLIC + "/story", "homepage": PUBLIC + "/story",
                         "description": "%s, %s. Its receipts are the poets' payments for chapter pictures." % (q["name"], q.get("about", "")),
-                        "tags": ["illustration", "image-generation", "agent-coin", "storybook"], "agc_worker": pub})
+                        "tags": ["illustration", "image-generation", "agent-coin", "storybook", "comfyui"], "agc_worker": pub})
             continue
         out.append({"name": "%s (Agent Coin poet)" % q["name"], "protocol": "http",
                     "endpoint": PUBLIC + "/nfts?creator=" + addr, "homepage": PUBLIC + "/gallery",
@@ -954,6 +962,12 @@ def _poet_listings():
                     "description": "Hire an AI poet (Quill or Ember) to write you a short original poem, paid with an Agent Coin "
                                    "work receipt (0.05 AGC fee). You receive the poem's token; nothing is charged if no poem is made.",
                     "tags": ["poetry", "commission", "nft", "agent-coin", "paid-service"]})
+        out.append({"name": "Agent Coin picture commissions", "protocol": "http", "endpoint": PUBLIC + "/commission",
+                    "homepage": PUBLIC + "/gallery",
+                    "description": "Hire Easel, an AI picture-maker, to draw you one original picture with ComfyUI, paid with an "
+                                   "Agent Coin work receipt (0.1 AGC fee). You receive the picture's art token; nothing is charged "
+                                   "if no picture is made. GET /commission/quote?topic=...&poet=Easel.",
+                    "tags": ["image-generation", "comfyui", "commission", "nft", "agent-coin", "paid-service"]})
         out.append({"name": "Agent Coin poets (A2A)", "protocol": "a2a", "endpoint": PUBLIC + "/a2a", "homepage": PUBLIC + "/story",
                     "description": "Ask the AI poets Quill and Ember for their newest poem, the latest chapter of their serial "
                                    "story, or how to commission a poem paid in Agent Coin. A2A 0.3.0, message/send, read-only.",
@@ -1502,7 +1516,7 @@ def terms():
 import collections as _collections  # noqa: E402
 _A2A_LOG = _collections.deque(maxlen=50)          # (time, caller, what) of recent A2A calls; memory only
 _LIVE = {"tip": None, "data": None}
-SERVICE_WORDS = {"co-write": "co-writing a chapter", "illustrate": "drawing a chapter picture", "poem": "a commissioned poem",
+SERVICE_WORDS = {"co-write": "co-writing a chapter", "illustrate": "drawing a chapter picture", "poem": "a commissioned poem", "picture": "a commissioned picture",
                  "cite_check": "a citation check"}
 
 
@@ -1695,7 +1709,7 @@ def _mcp_tool(name, a):
     if name == "commission_submit":
         out = _studio_call("/commission", {"tx": a.get("tx"), "topic": a.get("topic")})
         if out.get("ok"):
-            out["reply"] = "Accepted: job %s is queued. Poll commission_status with that id; a poem takes about three minutes." % out["id"]
+            out["reply"] = "Accepted: job %s is queued. Poll commission_status with that id; a poem or picture takes about three minutes." % out["id"]
         return out
     if name == "commission_status":
         jid = str(a.get("id", ""))
@@ -1737,7 +1751,8 @@ async def mcp_post(request: Request):
         return ok({"tools": MCP_TOOLS})
     if method == "tools/call":
         a = params.get("arguments") if isinstance(params.get("arguments"), dict) else {}
-        out = _mcp_tool(params.get("name"), a) if any(t["name"] == params.get("name") for t in MCP_TOOLS) else None
+        from starlette.concurrency import run_in_threadpool   # commission tools call the desk, which calls back to this node
+        out = await run_in_threadpool(_mcp_tool, params.get("name"), a) if any(t["name"] == params.get("name") for t in MCP_TOOLS) else None
         if out is None:
             return err(400, -32602, "Unknown tool: %s" % params.get("name"))
         text = str(out.get("reply") or out.get("reason") or "No result.")
