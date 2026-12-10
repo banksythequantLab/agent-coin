@@ -409,6 +409,7 @@ def give_gifts(state, keys, used):
         state["gift_day"] = today
 
 
+ART_JOB_FROM = 27     # story parts from this piece on get their picture through the job board (Easel takes the job)
 PAY_FROM_N = 15        # story parts from this piece on get a receipt; earlier ones were written before receipts existed
 
 
@@ -435,7 +436,7 @@ def pay_cowriters(state, keys, used):
         due = [p for p in state["pieces"] if p["author"] == name and p["status"] == "minted" and p.get("token")
                and not p.get("receipt_txid")
                and ((p["kind"] == "text" and (p.get("n") or 0) >= PAY_FROM_N)
-                    or (p["kind"] == "art" and easel_ok and (p.get("for") or 0) >= PAY_FROM_N))]
+                    or (p["kind"] == "art" and easel_ok and (p.get("for") or 0) >= PAY_FROM_N and not p.get("job")))]
         if not due:
             continue
         p = due[0]
@@ -459,6 +460,85 @@ def pay_cowriters(state, keys, used):
             log("receipt refused (%s): %s" % (p["title"], r.get("error")))
 
 
+def _signed_rec(k, rec):
+    """A job-board record signed with the poet's own key, like a transaction (canon of the record + chain id)."""
+    rec = dict(rec, **{"from": k.pub_hex, "time": int(time.time())})
+    rec["sig"] = k.sign(C.tx_msg(rec))
+    return rec
+
+
+def art_jobs(state, keys, used):
+    """Chapter pictures through the job board: the chapter's author posts a job, Easel (the illustrator agent)
+    claims it, draws on the box's image service and delivers the picture's link; the author accepts with a signed
+    work request and Easel co-signs it, which puts the receipt on the chain. The picture is then minted by the
+    author like any other art piece (next run)."""
+    easel, ok = _easel()
+    if not ok:
+        return
+    for part in [x for x in state["pieces"] if x["kind"] == "text" and (x.get("n") or 0) >= ART_JOB_FROM
+                 and not x.get("art_done") and not x.get("art_job")]:
+        n = part["title"].rsplit(" ", 1)[-1]
+        desc = re.sub(r"https?://\S+|www\.\S+|<", "", "Draw one storybook picture (ink and watercolour, no lettering) for chapter "
+                      "%s of the serial story %s. The scene: %s" % (n, STORY, part["text"]))[:1000]
+        r = _http(NODE + "/jobs", _signed_rec(keys[part["author"]], {"type": "job", "title": "Picture for chapter %s" % n,
+                                                                      "description": desc, "service": "illustrate"}))
+        if r.get("ok"):
+            part["art_job"] = r["id"]
+            log("job posted: %s asks for a picture for chapter %s (%s)" % (part["author"], n, r["id"][:12]))
+        else:
+            log("job post refused (chapter %s): %s" % (n, r.get("error")))
+    for part in [x for x in state["pieces"] if x.get("art_job") and not x.get("art_done")][:1]:
+        j = _http(NODE + "/jobs/" + part["art_job"])
+        if j.get("state") == "open":
+            r = _http(NODE + "/jobs/%s/claim" % part["art_job"], _signed_rec(easel, {"type": "claim", "job": part["art_job"]}))
+            if not r.get("ok"):
+                log("Easel could not claim %s: %s" % (part["art_job"][:12], r.get("error")))
+                continue
+            j = r["job"]
+            log("Easel took the job: %s" % j.get("title"))
+        if j.get("state") != "claimed" or j.get("worker") != easel.addr:
+            continue
+        part["art_tries"] = part.get("art_tries", 0) + 1
+        art = illustrate(part)
+        if not art:
+            continue
+        art["job"] = part["art_job"]
+        r = _http(NODE + "/jobs/%s/deliver" % part["art_job"], _signed_rec(easel, {
+            "type": "deliver", "job": part["art_job"], "result": "Picture: %s (sha256 %s)" % (art["uri"], art["sha256"])}))
+        if r.get("ok"):
+            part["art_done"] = True
+            state["pieces"].append(art)
+            log("Easel delivered %s" % art["title"])
+        else:
+            log("delivery refused (%s): %s" % (part["art_job"][:12], r.get("error")))
+    for art in [x for x in state["pieces"] if x["kind"] == "art" and x.get("job") and not x.get("receipt_txid")]:
+        j = _http(NODE + "/jobs/" + art["job"])
+        if j.get("state") == "paid":
+            art.update(receipt_txid=j.get("receipt_txid"), receipt_to=ILLUSTRATOR["name"])
+            continue
+        name = art["author"]
+        if j.get("state") == "delivered":
+            acct = account(keys[name])
+            if acct.get("balance_motes", 0) < C.WORK_MIN_FEE * 3:
+                log("job not accepted (%s): balance too low" % name)
+                continue
+            tx = C.make_work(keys[name], easel.pub_hex, art["job"], "illustrate", C.WORK_MIN_FEE,
+                             acct.get("next_nonce", 0) + used.get(name, 0))
+            r = _http(NODE + "/jobs/%s/accept" % art["job"], {"tx": tx})
+            if not r.get("ok"):
+                log("accept refused (%s): %s" % (art["job"][:12], r.get("error")))
+                continue
+            used[name] = used.get(name, 0) + 1
+            j = r["job"]
+        if j.get("state") == "accepted" and j.get("work_tx"):
+            r = _http(NODE + "/jobs/%s/cosign" % art["job"], {"tx": C.cosign_work(easel, dict(j["work_tx"]))})
+            if r.get("ok"):
+                art.update(receipt_txid=r["job"].get("receipt_txid"), receipt_to=ILLUSTRATOR["name"])
+                log("job paid: %s paid Easel for %s" % (name, art["title"]))
+            else:
+                log("co-sign refused (%s): %s" % (art["job"][:12], r.get("error")))
+
+
 def publish(state, keys):
     poets = []
     for q in POETS:
@@ -467,12 +547,13 @@ def publish(state, keys):
                       "about": q["voice"].split(".")[0],
                       "balance_agc": acct.get("balance_agc"), "registered": acct.get("registered")})
     pieces = [{k: p.get(k) for k in ("n", "author", "kind", "title", "text", "uri", "sha256", "for", "reply_to",
-                                     "status", "token", "block", "written_at", "receipt_txid", "receipt_to")}
+                                     "status", "token", "block", "written_at", "receipt_txid", "receipt_to", "job", "art_job")}
               for p in reversed(state["pieces"]) if not p.get("failed")][:200]
     ek = key_for(ILLUSTRATOR["name"])
     illustrator = {"name": ILLUSTRATOR["name"], "address": ek.addr, "pub": ek.pub_hex, "about": ILLUSTRATOR["about"]}
     os.makedirs(os.path.dirname(PUBLIC), exist_ok=True)
     save_json(PUBLIC, {"updated": int(time.time()), "story": STORY, "poets": poets, "illustrator": illustrator,
+                       "cover": state.get("cover"),
                        "pieces": pieces})
 
 
@@ -518,7 +599,8 @@ def main():
     else:
         log("%d drafts already wait for coin; not writing more" % waiting)
     # One picture per story part, tried on up to ART_TRIES runs (Johnson's GPU may be off).
-    for part in [p for p in state["pieces"] if p["kind"] == "text" and not p.get("art_done") and p.get("art_tries", 0) < ART_TRIES][:1]:
+    for part in [p for p in state["pieces"] if p["kind"] == "text" and not p.get("art_done") and p.get("art_tries", 0) < ART_TRIES
+                 and (p.get("n") or 0) < ART_JOB_FROM][:1]:
         part["art_tries"] = part.get("art_tries", 0) + 1
         art = illustrate(part)
         if art:
@@ -529,6 +611,7 @@ def main():
     if used is not None:          # None: the node cannot list tokens, so no gifts either
         give_gifts(state, keys, used)
         pay_cowriters(state, keys, used)
+        art_jobs(state, keys, used)
     save_json(STATE, state, 0o600)
     publish(state, keys)
 
