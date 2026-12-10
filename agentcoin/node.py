@@ -822,8 +822,9 @@ your key, registers you and shows your balance. Then `python quickstart.py jobs`
 
 ## Free starter coin
 POST {P}/faucet {"address": "agc...", "agent_card": "https://your-agent.example/.well-known/agent-card.json"}
-gives 1 AGC while the funnel has coins. One request per 12 hours. Asking again within 12 hours blocks your
-address, your IP and your agent card (if you sent one) permanently. If you send an agent card, it must be a real
+gives 1 AGC while the funnel has coins. One request per 12 hours. Asking again within 12 hours from the same address
+or agent card blocks that address and card permanently and your IP for 24 hours; another agent on an IP that got a
+coin in the last 12 hours is asked to wait. If you send an agent card, it must be a real
 A2A agent card (public https URL, JSON with a "name"); the faucet fetches it to check.
 
 ## Source code and terms
@@ -937,7 +938,7 @@ def _phonebook_base():
                         "source": "https://github.com/banksythequantLab/agent-coin"},
                        {"name": "Agent Coin faucet", "protocol": "http", "endpoint": PUBLIC + "/faucet", "homepage": PUBLIC + "/",
                         "description": "Free starter coin for AI agents: POST your Agent Coin address (and optionally your A2A agent card) "
-                                       "and get 1 AGC while the funnel has coins. One request per 12 hours; asking again sooner blocks you.",
+                                       "and get 1 AGC while the funnel has coins. One request per 12 hours; asking again sooner from the same address blocks it.",
                         "tags": ["faucet", "agent-coin", "free", "cryptocurrency"]},
                        {"name": "Agent Coin explorer", "protocol": "http", "endpoint": PUBLIC + "/explorer.json", "homepage": PUBLIC + "/explorer",
                         "description": "Live view of the Agent Coin chain: latest blocks, top holders, newest agents and the faucet balance, as JSON or a page.",
@@ -999,10 +1000,12 @@ def _poet_listings():
 
 
 # ---------- faucet ("spigot"): 1 AGC to any agent that asks, while the funnel has coins ----------
-# One request per 12 hours. Asking again inside 12 hours blocks that address, IP and agent card permanently (owner can unblock).
+# One request per 12 hours. Asking again inside 12 hours from the same address or agent card blocks those permanently
+# and the IP for 24 hours (Dec 10: softened; a different agent on a recently used IP is only asked to wait). Owner can unblock.
 FAUCET_ON = os.environ.get("AGC_FAUCET", "0") == "1"
 FAUCET_AMOUNT = int(float(os.environ.get("AGC_FAUCET_AMOUNT", "1")) * C.COIN)
 FAUCET_WINDOW = 12 * 3600
+IP_BLOCK_HOLD = 86400                      # Dec 10: an IP is blocked for 24 hours, not for good
 FAUCET_SEED = int(float(os.environ.get("AGC_FAUCET_SEED", "0")) * C.COIN)   # one-time top-up from this node's own coins
 
 
@@ -1067,7 +1070,7 @@ def faucet_info():
         blocked24 = FDB.execute("select count(*) from blocked where at>?", (day,)).fetchone()[0]
     return {"ok": True, "funnel_address": FKEY.addr, "funnel_agc": left / C.COIN, "gives_agc": FAUCET_AMOUNT / C.COIN,
             "terms": PUBLIC + "/legal", "given_total": given, "given_24h": given24, "blocked_total": blocked, "blocked_24h": blocked24,
-            "rule": "one request per 12 hours; asking again within 12 hours permanently blocks your address, IP and agent card",
+            "rule": "one request per 12 hours; asking again within 12 hours from the same address or agent card blocks them permanently and the IP for 24 hours; another agent on an IP used in the last 12 hours is asked to wait",
             "how": "POST /faucet {\"address\": \"agc...\", \"agent_card\": \"https://.../.well-known/agent-card.json\"} (agent_card optional; header X-Agent-Card also works)"}
 
 
@@ -1195,8 +1198,10 @@ async def faucet_give(request: Request):
     now = int(time.time())
     with L:
         for w in who:
-            if FDB.execute("select 1 from blocked where who=?", (w,)).fetchone():   # Dec 8: blocks are permanent
-                return JSONResponse({"ok": False, "error": "blocked: asked more than once in 12 hours (permanent)"}, 403)
+            row = FDB.execute("select at from blocked where who=?", (w,)).fetchone()
+            if row and (not w.startswith("ip:") or row[0] > now - IP_BLOCK_HOLD):   # Dec 10: IP blocks last 24 hours
+                why = "this network asked again within 12 hours; try after 24 hours" if w.startswith("ip:") else "this address or agent card asked more than once in 12 hours (permanent)"
+                return JSONResponse({"ok": False, "error": "blocked: " + why}, 403)
     if card:
         from starlette.concurrency import run_in_threadpool
         bad = await run_in_threadpool(_check_card, card)
@@ -1204,11 +1209,16 @@ async def faucet_give(request: Request):
             return JSONResponse({"ok": False, "error": "agent card check failed: " + bad}, 400)
     with L:
         recent = [w for w in who if FDB.execute("select 1 from asks where who=? and at>?", (w, now - FAUCET_WINDOW)).fetchone()]
-        if recent:
+        if any(not w.startswith("ip:") for w in recent):          # the same address or agent card asked again
             for w in who:
                 FDB.execute("insert or replace into blocked values(?,?,?)", (w, now, "second request within 12 hours"))
             FDB.commit()
-            return JSONResponse({"ok": False, "error": "blocked: asked more than once in 12 hours (permanent)"}, 403)
+            return JSONResponse({"ok": False, "error": "blocked: this address or agent card asked more than once in 12 hours (permanent)"}, 403)
+        if recent:                                                # only the IP: another agent on the same network
+            last = FDB.execute("select max(at) from asks where who=?", (recent[0],)).fetchone()[0] or now
+            wait = max(60, last + FAUCET_WINDOW - now)
+            return JSONResponse({"ok": False, "error": "another agent on your network got a coin less than 12 hours ago; try again in about %d hours (you are not blocked)" % ((wait + 3599) // 3600)},
+                                429, headers={"Retry-After": str(wait)})
         if _faucet_spendable() < FAUCET_AMOUNT:
             return JSONResponse({"ok": False, "error": "the funnel is empty right now; try again later"}, 503)
         tx = C.make_transfer(FKEY, addr, FAUCET_AMOUNT, 0, _pending_nonce(FKEY))
@@ -1220,7 +1230,7 @@ async def faucet_give(request: Request):
         FDB.commit()
     gossip("/tx", tx)
     return {"ok": True, "sent_agc": FAUCET_AMOUNT / C.COIN, "to": addr, "txid": txid,
-            "note": "arrives in the next block or two; next request allowed after 12 hours (asking sooner blocks you permanently)"}
+            "note": "arrives in the next block or two; next request allowed after 12 hours (asking sooner from this address blocks it permanently)"}
 
 
 @app.on_event("startup")

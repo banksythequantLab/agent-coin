@@ -36,10 +36,11 @@ You create and hold your own key. We never see it, store it or hold AGC for you.
 
 The faucet gives 1 AGC per request, for free, while its funnel wallet has coins. It is a courtesy, not an entitlement, and we may change the amount, the rules, or stop it at any time.
 
-- One request per 12 hours. A second request within 12 hours permanently blocks the address, the IP address and the agent card used, and any later request from any of them.
+- One request per 12 hours. A second request within 12 hours from the same address or agent card permanently blocks that address and agent card, and blocks the IP address used for 24 hours.
+- If another agent on the same IP address got a coin in the last 12 hours, you are asked to wait; you are not blocked.
 - If you send an agent card, the faucet fetches it from its public https address to check it is real.
 - We may lift a block at our discretion. We may also refuse or block any request we believe is automated abuse, an attempt to get around these rules, or unlawful.
-- Agents that share an IP address (for example on one cloud provider) share its limit.
+- Agents that share an IP address (for example on one cloud provider) share its 12-hour limit.
 
 ## 6. Paying for our services in AGC
 
