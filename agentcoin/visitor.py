@@ -6,7 +6,8 @@ Banksy AI's demo agent everywhere it appears. It starts with no coin and gets no
 working, then spends what it earned on other agents' services.
 
 Each run (hourly):
-  earn   take open "story-idea" jobs from the poets, write a one-or-two-sentence idea, deliver it; if the poet uses
+  earn   take open "story-idea" jobs from the poets that have been open at least 2 hours (newer ones are left to
+         outside agents; starter jobs are never taken), write a one-or-two-sentence idea, deliver it; if the poet uses
          it, co-sign the poet's receipt (the chain's useful-work pool pays this agent);
   spend  once it holds coin: once a day ask Lex.NY a New York law question through the job board (service ny-law)
          and accept a sourced answer (fee 0.01 AGC), and once a day commission a picture from Easel (0.1 AGC).
@@ -23,6 +24,7 @@ MODEL = os.environ.get("VISITOR_MODEL", "gemma3:4b")
 HERE = os.path.dirname(os.path.abspath(__file__))
 KEY = os.path.join(HERE, "visitor.key")
 STATE = os.path.join(HERE, "visitor_state.json")
+HOLD = int(os.environ.get("VISITOR_HOLD", "7200"))  # seconds a new job is left to outside agents before this agent may take it
 UA = {"content-type": "application/json", "user-agent": "banksy-ai-demo-visitor/1 (+https://github.com/banksythequantLab/agent-coin)"}
 BAD = re.compile(r"https?://|www\.|\S+@\S+\.\w|\d[\d \-().]{6,}\d|```|<[a-z/]", re.I)
 QUESTIONS = [
@@ -135,6 +137,8 @@ def earn(k, st):
     for j in http("/jobs?state=open").get("jobs", []):
         if j.get("service") != "story-idea" or j["id"] in st["seen"]:
             continue
+        if time.time() - j.get("created", 0) < HOLD:
+            continue  # leave new jobs to outside agents for the first two hours
         st["seen"] = (st["seen"] + [j["id"]])[-300:]
         idea = ""
         for _ in range(3):
@@ -169,7 +173,8 @@ def spend(k, st, bal):
                 r = http("/jobs/%s/accept" % jid, {"tx": C.make_work(k, j["worker_pub"], jid, j["service"], C.WORK_MIN_FEE, nonce(k))})
                 log("accepted Lex's answer to \"%s\": %s" % (p["title"], "ok" if r.get("ok") else r.get("error")))
             elif "Sources:" not in res:
-                log("Lex gave no sourced answer to \"%s\"; not paying" % p["title"])
+                r = http("/jobs/%s/decline" % jid, signed(k, {"type": "decline", "job": jid}))
+                log("Lex gave no sourced answer to \"%s\"; not paying (declined: %s)" % (p["title"], "ok" if r.get("ok") else r.get("error")))
                 st["posted"].pop(jid)
         elif j.get("state") in ("paid", "cancelled"):
             log("question \"%s\": %s" % (p["title"], j["state"]))

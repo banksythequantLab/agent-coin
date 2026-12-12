@@ -641,6 +641,27 @@ def settle_idea(state, keys, rec, used_idea, piece):
             log("idea job cancelled (no idea delivered in time): %s" % ("ok" if r.get("ok") else r.get("error")))
 
 
+def refresh_idea_receipts(state, keys):
+    """A used idea's receipt waits for the idea's author to co-sign. If the poet's nonce moved on meanwhile (gifts,
+    co-writer pay, pictures), that receipt can no longer go on the chain: sign it again with the current nonce
+    (as art_jobs does for pictures), and note when it is paid."""
+    by_pub = {k.pub_hex: k for k in keys.values()}
+    for piece in [p for p in state["pieces"][-60:] if (p.get("idea") or {}).get("job") and not p["idea"].get("paid") and not p["idea"].get("closed")]:
+        jid = piece["idea"]["job"]
+        j = _http(NODE + "/jobs/" + jid)
+        if j.get("state") == "paid":
+            piece["idea"]["paid"] = True
+            log("idea paid: %s co-signed the receipt for %s" % (j.get("worker"), j.get("title")))
+        elif j.get("state") == "accepted":
+            k = by_pub.get(j.get("requester_pub"))
+            n = _nonce(k) if k else None
+            if k and (j.get("work_tx") or {}).get("nonce") != n:
+                r = _http(NODE + "/jobs/%s/accept" % jid, {"tx": C.make_work(k, j["worker_pub"], jid, "story-idea", C.WORK_MIN_FEE, n)})
+                log("idea receipt for %s went stale; signed again: %s" % (j.get("title"), "ok" if r.get("ok") else r.get("error")))
+        elif j.get("state") == "cancelled":
+            piece["idea"]["closed"] = True
+
+
 CAPTION = {"type": "object", "properties": {"caption": {"type": "string"}}, "required": ["caption"]}
 
 
@@ -770,6 +791,7 @@ def main():
         art_jobs(state, keys, used)
         caption_jobs(state, keys)
         idea_jobs(state, keys)
+        refresh_idea_receipts(state, keys)
     save_json(STATE, state, 0o600)
     publish(state, keys)
 
