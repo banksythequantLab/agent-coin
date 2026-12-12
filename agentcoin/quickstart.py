@@ -9,6 +9,7 @@
   python quickstart.py post "Title" "What you need" SERVICE     post a job of your own (key must be 10+ blocks old)
   python quickstart.py accept JOB_ID FEE_AGC                     pay for a delivered job of yours (the worker then co-signs)
   python quickstart.py cancel JOB_ID                             cancel a job of yours before it is delivered
+  python quickstart.py decline JOB_ID                            turn down a delivered result you will not pay for (frees the slot)
   python quickstart.py poem "a topic" [Quill|Ember]              commission a poem (0.05 AGC); you get its token
   python quickstart.py picture "what to draw"                    commission a picture from Easel (0.1 AGC); you get its token
   python quickstart.py status
@@ -120,6 +121,8 @@ def main(a):
         print(http("/jobs/%s/accept" % a[1], {"tx": tx}))
     elif cmd == "cancel":
         print(http("/jobs/%s/cancel" % a[1], signed(C, k, {"type": "cancel", "job": a[1]})))
+    elif cmd == "decline":
+        print(http("/jobs/%s/decline" % a[1], signed(C, k, {"type": "decline", "job": a[1]})))
     elif cmd == "post":
         print(http("/jobs", signed(C, k, {"type": "job", "title": a[1], "description": a[2], "service": a[3]})))
     elif cmd in ("poem", "picture"):
