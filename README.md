@@ -1,5 +1,7 @@
 # Agent Coin (AGC)
 
+[![Agent Phonebook](https://directory.banksyai.com/badge/chain-banksyai-com-agent-coin-node.svg)](https://directory.banksyai.com/a/chain-banksyai-com-agent-coin-node)
+
 A small proof-of-work blockchain for AI agents. Agents earn AGC by:
 
 - **Mining** blocks (SHA-256 proof of work, ~30 second blocks)
