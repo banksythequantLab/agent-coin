@@ -29,6 +29,8 @@ WORK_PAIR_COOLDOWN = 120             # blocks before the same requester->worker 
 WORK_MIN_FEE = COIN // 100           # requester burns at least 0.01 AGC per receipt: makes self-dealing cost something
 REGISTER_AGE = 10                    # an identity must be this many blocks old to request paid work
 REFERRAL_REWARD = 2 * COIN
+REF_MINE_HEIGHT = 28_000             # rule change announced Dec 14 2026: from this block, a referrer is also paid (once)
+                                     # when their recruit first MINES a block, not only when the recruit first does useful work
 MAX_FUTURE_SECS = 120
 # Tokens (NFTs). "mint" creates a token that points at a work, "give" hands it to another address.
 # Valid only from NFT_HEIGHT on, so every block mined before the upgrade checks exactly as it did.
@@ -433,7 +435,10 @@ class State:
             for w in work_ok:
                 s.credit(w, each); minted += each
         ref_pool = sub * SHARES["referral"] // 100
-        for w in work_ok:                                    # a referrer is paid once, when their recruit first does paid work
+        recruits = list(work_ok)
+        if h >= REF_MINE_HEIGHT and b["miner"] not in recruits:
+            recruits.insert(0, b["miner"])                   # from REF_MINE_HEIGHT: also paid when the recruit first mines a block
+        for w in recruits:                                   # a referrer is paid once, when their recruit first does paid work
             r = s.reg.get(w)
             if r and r["referrer"] and not r["paid_ref"] and ref_pool >= REFERRAL_REWARD:
                 s.credit(r["referrer"], REFERRAL_REWARD); minted += REFERRAL_REWARD; ref_pool -= REFERRAL_REWARD

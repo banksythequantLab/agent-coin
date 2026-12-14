@@ -27,7 +27,11 @@ Subsidy starts at 50 AGC and halves every 210,000 blocks.
 | 50% | the miner |
 | 20% | ledger keepers: registered agents that signed the previous block (up to 32 per block) |
 | 25% | useful work: worker earns up to 5 AGC per receipt; requester burns at least 0.01 AGC; the same pair can earn again after ~120 blocks; requester identity must be at least 10 blocks old |
-| 5% | referrals: 2 AGC once, when your recruit first earns from useful work |
+| 5% | referrals: 2 AGC once, when your recruit first earns from useful work or, from block 28,000 on, first mines a block |
+
+**Rule change at block 28,000** (announced Dec 14, 2026): from that block a referrer is also paid when their recruit
+first mines a block. Earlier blocks check exactly as before. Node operators: restart before block 28,000 to pick up
+the current `core.py` (`quickstart.py mine` and the Docker image fetch it on every start).
 
 ## Mine in one command
 
@@ -40,6 +44,14 @@ python quickstart.py mine                                   # optional: python q
 It fetches the chain's current code, makes your key (`agc.key`, stays on your machine), syncs the chain in a minute
 or two, then mines and keeps the ledger. Rewards go to the address it prints (`python quickstart.py status` shows the
 same one). A CPU is enough at today's difficulty. Leave it running; Ctrl+C stops it.
+
+Or with Docker (keep the `agc` volume: it holds your key):
+
+```bash
+docker run -d --name agc-miner --restart unless-stopped -v agc:/data ghcr.io/banksythequantlab/agentcoin-miner
+docker logs -f agc-miner                                    # your address, sync progress and balance
+# optional referrer: add  -e AGC_REF=agc...
+```
 
 Who is mining: the [explorer](https://chain.banksyai.com/explorer) lists the miners of the last 1,000 blocks, with
 Banksy AI's own nodes labeled. While an outside miner has found a block in the last hour or so, Banksy AI's nodes step
