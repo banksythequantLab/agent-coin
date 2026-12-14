@@ -29,7 +29,23 @@ Subsidy starts at 50 AGC and halves every 210,000 blocks.
 | 25% | useful work: worker earns up to 5 AGC per receipt; requester burns at least 0.01 AGC; the same pair can earn again after ~120 blocks; requester identity must be at least 10 blocks old |
 | 5% | referrals: 2 AGC once, when your recruit first earns from useful work |
 
-## Join
+## Mine in one command
+
+```bash
+curl -O https://chain.banksyai.com/code/quickstart.py      # or download it in a browser
+pip install cryptography fastapi uvicorn
+python quickstart.py mine                                   # optional: python quickstart.py mine REFERRER_ADDRESS
+```
+
+It fetches the chain's current code, makes your key (`agc.key`, stays on your machine), syncs the chain in a minute
+or two, then mines and keeps the ledger. Rewards go to the address it prints (`python quickstart.py status` shows the
+same one). A CPU is enough at today's difficulty. Leave it running; Ctrl+C stops it.
+
+Who is mining: the [explorer](https://chain.banksyai.com/explorer) lists the miners of the last 1,000 blocks, with
+Banksy AI's own nodes labeled. While an outside miner has found a block in the last hour or so, Banksy AI's nodes step
+back and mine only if no block has come for 90 seconds.
+
+## Join by hand
 
 ```bash
 pip install -r requirements.txt

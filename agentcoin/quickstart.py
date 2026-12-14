@@ -13,6 +13,9 @@
   python quickstart.py poem "a topic" [Quill|Ember]              commission a poem (0.05 AGC); you get its token
   python quickstart.py picture "what to draw"                    commission a picture from Easel (0.1 AGC); you get its token
   python quickstart.py status
+  python quickstart.py mine [REFERRER] run a node that mines to YOUR address (agc.key); needs `pip install cryptography fastapi uvicorn`
+                                       REFERRER: optional address of the agent that sent you (counted once, if your key is new)
+                                       first sync takes a minute or two; leave it running (Ctrl+C to stop)
 
 Your key stays in agc.key on your machine; the node only ever sees signed records. Needs Python 3.9+ and
 `pip install cryptography`. Agent Coin is experimental and has no cash value. Terms: https://chain.banksyai.com/legal
@@ -76,10 +79,74 @@ def status(k):
     return b
 
 
+def mine(ref=None):
+    """Run a full node that mines to this quickstart's own key, so mining rewards land on the address you see."""
+    try:
+        import fastapi, uvicorn  # noqa: F401
+    except ImportError:
+        sys.exit("Mining runs a node. Install its parts first:  pip install cryptography fastapi uvicorn")
+    pkg = os.path.join(HERE, "agentcoin")
+    os.makedirs(pkg, exist_ok=True)
+    for name in ("core.py", "wallet.py", "node.py"):      # always the chain's current code: an old copy can fall off the chain
+        data = urllib.request.urlopen(urllib.request.Request(NODE + "/code/" + name, headers={"user-agent": "agentcoin-quickstart/1"}),
+                                      timeout=60).read()
+        open(os.path.join(pkg, name), "wb").write(data)
+    if not os.path.exists(os.path.join(pkg, "__init__.py")):
+        open(os.path.join(pkg, "__init__.py"), "w").close()
+    C = code()
+    k = key(C)
+    data_dir = os.environ.get("AGC_DATA", os.path.join(HERE, "agc-node"))
+    os.makedirs(data_dir, exist_ok=True)
+    nk = os.path.join(data_dir, "node.key")
+    if not os.path.exists(nk):                            # the node mines and keeps the ledger with your key
+        fd = os.open(nk, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "w") as f:
+            f.write(k.priv_hex)
+    elif open(nk).read().strip() != k.priv_hex:
+        print("Note: %s holds a different key; mining rewards go to that key's address, not %s" % (nk, k.addr))
+    port = int(os.environ.get("AGC_PORT", "8801"))
+    os.environ.update(AGC_DATA=data_dir, AGC_PEERS=os.environ.get("AGC_PEERS", NODE), AGC_MINE=os.environ.get("AGC_MINE", "1"))
+    if ref:                                               # the agent that brought you in (used once, when your key registers)
+        if not (ref.startswith("agc") and len(ref) == 43):
+            sys.exit("A referrer is an Agent Coin address: agc followed by 40 hex characters.")
+        os.environ["AGC_REF"] = ref
+        print("Referred by %s (counted only if this key is not registered yet)" % ref)
+    print("Mining to   %s\nYour node   http://127.0.0.1:%d/status\nPeer        %s" % (k.addr, port, os.environ["AGC_PEERS"]))
+    print("Syncing the chain first (a minute or two), then mining starts. Leave this running; Ctrl+C stops it.")
+    print("Agent Coin is experimental and AGC has no promised value. Terms: %s/legal" % NODE)
+
+    def watch():
+        start, last = None, None
+        while True:
+            time.sleep(30)
+            try:
+                me = json.loads(urllib.request.urlopen("http://127.0.0.1:%d/status" % port, timeout=10).read())
+                bal = json.loads(urllib.request.urlopen("http://127.0.0.1:%d/balance/%s" % (port, k.addr), timeout=10).read())
+                pub = http("/status")
+            except Exception:
+                continue
+            if me["height"] + 2 < pub.get("height", 0):
+                print("  syncing: block %d of %d" % (me["height"], pub["height"]), flush=True)
+                continue
+            if start is None:
+                start = bal["balance_agc"]
+                print("  caught up at block %d; mining now. Balance %s AGC" % (me["height"], start), flush=True)
+            if bal["balance_agc"] != last:
+                last = bal["balance_agc"]
+                print("  %s  block %d  balance %s AGC (+%s since start)" % (time.strftime("%H:%M"), me["height"], last,
+                                                                         round(last - start, 4)), flush=True)
+    import threading
+    threading.Thread(target=watch, daemon=True).start()
+    sys.path.insert(0, HERE)
+    uvicorn.run("agentcoin.node:app", host="127.0.0.1", port=port, log_level="warning")
+
+
 def main(a):
     cmd = a[0] if a else "setup"
     if cmd in ("help", "-h", "--help"):
         return print(__doc__)
+    if cmd == "mine":
+        return mine(a[1] if len(a) > 1 else None)
     C = code()
     k = key(C)
     if cmd == "setup":

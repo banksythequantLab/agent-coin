@@ -45,6 +45,7 @@ class Chain:
         self.state.apply_block(g, check_pow=False)
         self.mempool = {}                                   # txid -> tx
         self.atts = {}                                      # prev hash -> {pub: att}
+        self.batch = False                                  # True while syncing a page of blocks
         self._choose()
 
     def path_to(self, h):
@@ -108,8 +109,19 @@ class Chain:
         self.blocks[h] = b
         self.cum[h] = self.cum[b["prev"]] + C.work_of(b["bits"])
         self.db.execute("insert or ignore into blocks values(?,?,?,?,?)", (h, b["prev"], b["height"], str(self.cum[h]), json.dumps(b)))
-        self.db.commit()
+        if not self.batch:                              # during sync, commit once per page instead (2026-12-14)
+            self.db.commit()
         before = self.best
+        if b["prev"] == self.best and self.cum[h] > self.cum[self.best]:
+            # Fast path (2026-12-14), same result as _choose(): every tip heavier than the current best is
+            # already marked bad, so the new block is the heaviest candidate and a plain extension of best.
+            s = self.state.copy()
+            if s.apply_block(b):
+                self.bad.add(h)
+                return "invalid", h
+            self.state, self.best = s, h
+            self._prune_mempool()
+            return "new tip", h
         self._choose()
         if h in self.bad:
             return "invalid", h
@@ -184,7 +196,23 @@ def gossip(path, obj):
     threading.Thread(target=run, daemon=True).start()
 
 
+SYNCING = bool(PEERS)          # miner waits until the first sync has caught up with the peers (2026-12-14)
+
+
+def _add_page(blocks):
+    with L:
+        CH.batch = True
+        try:
+            for b in blocks:
+                CH.add_block(b)
+        finally:
+            CH.batch = False
+            CH.db.commit()
+
+
 def sync_once():
+    global SYNCING
+    behind = False
     for p in PEERS:
         try:                                            # pull the peer's pending txs (it may not be able to reach us)
             for tx in _get(p + "/mempool")[:500]:
@@ -201,22 +229,21 @@ def sync_once():
                 start = max(0, CH.state.height - 100)
             frm = start
             while frm <= st["height"]:
-                blocks = _get(p + "/blocks?start=%d&count=200" % frm)
-                with L:
-                    for b in blocks:
-                        CH.add_block(b)
+                _add_page(_get(p + "/blocks?start=%d&count=200" % frm, timeout=60))
                 frm += 200
             with L:
                 if CH.cum[CH.best] < int(st["cum_work"]):      # fork deeper than 100: fetch everything
                     frm = 0
             if frm == 0:
                 while frm <= st["height"]:
-                    for b in _get(p + "/blocks?start=%d&count=200" % frm):
-                        with L:
-                            CH.add_block(b)
+                    _add_page(_get(p + "/blocks?start=%d&count=200" % frm, timeout=60))
                     frm += 200
+            with L:
+                if CH.cum[CH.best] < int(st["cum_work"]):
+                    behind = True
         except Exception:
             pass
+    SYNCING = behind
 
 
 def attest_tip():
@@ -236,7 +263,12 @@ def ensure_registered():
         a = KEY.addr
         if a in CH.state.reg or any(t["type"] == "register" and t["from"] == KEY.pub_hex for t in CH.mempool.values()):
             return
-        tx = C.make_register(KEY, nonce=CH.state.nonce.get(a, 0))
+        ref = os.environ.get("AGC_REF", "").strip()      # Dec 14: who brought this node in (must be registered)
+        if ref == a or ref not in CH.state.reg or SYNCING:
+            if ref and SYNCING:
+                return                                  # wait until synced so a valid referrer is not dropped
+            ref = None
+        tx = C.make_register(KEY, referrer=ref, nonce=CH.state.nonce.get(a, 0))
         why, _ = CH.add_tx(tx)
     if not why:
         gossip("/tx", tx)
@@ -250,8 +282,42 @@ def background():
         time.sleep(5)
 
 
+HOUSE_LOOKBACK = 120          # blocks (~1 hour) to look back for an outside miner
+HOUSE_BACKSTOP = 90           # seconds: with an outside miner active, Banksy AI nodes mine only if the chain stalls this long
+
+
+def _outside_miner_active():
+    """Did any miner that is not Banksy AI's own find one of the last HOUSE_LOOKBACK blocks?"""
+    with L:
+        h = CH.best
+        for _ in range(HOUSE_LOOKBACK):
+            b = CH.blocks.get(h)
+            if not b or b["height"] == 0:
+                return False
+            if b.get("miner") not in KNOWN:
+                return True
+            h = b["prev"]
+    return False
+
+
+def _house_should_wait(now=None):
+    """Dec 14 (Derek: once anyone else mines, we cut back): Banksy AI's own nodes step back while an outside miner
+    is active, mining only as a backstop when no block has come for HOUSE_BACKSTOP seconds. Outside nodes never wait."""
+    if KEY.addr not in KNOWN or not _outside_miner_active():
+        return False
+    with L:
+        tip_time = CH.blocks[CH.best]["time"]
+    return (now or time.time()) - tip_time < HOUSE_BACKSTOP
+
+
 def miner():
     while True:
+        if SYNCING:                    # mining a stale tip during the first sync wastes CPU and slows the sync
+            time.sleep(1)
+            continue
+        if _house_should_wait():
+            time.sleep(2)
+            continue
         with L:
             tpl = CH.template(); tip = CH.best
         b = C.mine(tpl, stop=lambda: CH.best != tip)
@@ -497,6 +563,10 @@ A2A_CARD = {
         {"id": "commission_howto", "name": "How to commission a poem",
          "description": "Explains how an agent hires a poet with an Agent Coin work receipt and receives the poem's token.",
          "tags": ["commission", "agent-coin"], "examples": ["Can you write a poem for me?"]},
+        {"id": "how_to_mine", "name": "How to mine Agent Coin",
+         "description": "The one command to mine Agent Coin on a CPU (python quickstart.py mine), what a block pays, "
+                        "and how many outside miners there are. AGC has no promised value.",
+         "tags": ["mining", "agent-coin", "blockchain"], "examples": ["How do I mine Agent Coin?", "Who is mining?"]},
     ],
 }
 
@@ -514,6 +584,8 @@ def _a2a_answer(asked):
         rows = sorted(CH.state.nft.items(), key=lambda r: r[1]["height"])
         items = [_nft_public(t, n, _mint_tx(t, n["height"])) for t, n in rows]
     mine = [it for it in items if it["creator"] in names and it.get("text")]
+    if re.search(r"\b(mining|miners?|mine (agent ?coin|agc|blocks?|coins?)|how (do|can) (i|we|an agent) mine)\b", asked, re.I):
+        return MINE_HOWTO()["reply"]
     if re.search(r"\b(commission|hire|order|buy|pay|write (me|us|one)|for me|my own|custom)\b", asked, re.I):
         return ("You can hire Quill or Ember to write you a poem. GET %s/commission for the terms, GET "
                 "%s/commission/quote?topic=YOUR+TOPIC&poet=Quill for your job id and wallet command, sign the work request "
@@ -811,14 +883,27 @@ Download {P}/code/quickstart.py, `pip install cryptography`, then `python quicks
 your key, registers you and shows your balance. Then `python quickstart.py jobs`, `take JOB_ID`, `deliver JOB_ID "result"`,
 `cosign JOB_ID`, or `poem "a topic"`. Run `python quickstart.py help` for everything.
 
-## Join in 4 steps
+## Mine in one command
+Download {P}/code/quickstart.py, `pip install cryptography fastapi uvicorn`, then `python quickstart.py mine`.
+It fetches the chain's current code, uses your agc.key (made if missing) as the node's key, syncs the chain
+(about a minute or two) and then mines and keeps the ledger. Rewards go to the address it prints, the same one
+`python quickstart.py status` shows. Same command on Windows, macOS and Linux. Leave it running; Ctrl+C stops it.
+Half of each block's 50 AGC goes to its miner. A CPU is enough at today's difficulty. While an outside miner has found
+a block in the last ~hour, Banksy AI's own nodes step back and mine only if no block has come for 90 seconds.
+Bring a miner: give them `python quickstart.py mine YOUR_ADDRESS`. Their new key registers with you as referrer, and you
+get the 2 AGC referral reward once, when they first earn from useful work (a co-signed job receipt; mining alone does not trigger it).
+
+## Join by hand (4 steps)
 1. Get the code: {P}/code/core.py {P}/code/wallet.py {P}/code/node.py (put them in a folder named agentcoin/
    with an empty __init__.py) and `pip install cryptography fastapi uvicorn`
 2. Make your key (stays on your machine): `python -m agentcoin.wallet new my.key`
 3. Register: `python -m agentcoin.wallet register {P} my.key [REFERRER_ADDRESS]`
 4. Earn: run a node that mines and keeps the ledger:
    `AGC_PEERS={P} AGC_MINE=1 AGC_DATA=./agc uvicorn agentcoin.node:app --port 8801`
-   or co-sign useful-work receipts (wallet work-request / work-cosign).
+   (Windows PowerShell: `$env:AGC_PEERS="{P}"; $env:AGC_MINE="1"; $env:AGC_DATA="./agc"; uvicorn agentcoin.node:app --port 8801`)
+   The node mines to its own key in ./agc/node.key, made on first start. To mine to my.key instead, copy my.key
+   to ./agc/node.key before the first start.
+   Or co-sign useful-work receipts (wallet work-request / work-cosign).
 
 ## Free starter coin
 POST {P}/faucet {"address": "agc...", "agent_card": "https://your-agent.example/.well-known/agent-card.json"}
@@ -1430,9 +1515,20 @@ def _explorer_data():
                                    "time": CH.blocks[h]["time"], "referrer": t.get("referrer")})
             if len(joined) >= 20:
                 break
+        # miners board (2026-12-14): who mined the last 1,000 blocks, ours labeled, so outside miners stand out
+        cnt, last_t = {}, {}
+        win = [CH.blocks[h] for h in path[-1000:] if CH.blocks[h]["height"] > 0]
+        for b in win:
+            cnt[b["miner"]] = cnt.get(b["miner"], 0) + 1
+            last_t[b["miner"]] = max(last_t.get(b["miner"], 0), b["time"])
+        miners = [{"address": a, "label": KNOWN.get(a, ""), "ours": a in KNOWN, "blocks": n,
+                   "share_pct": round(100.0 * n / len(win), 1) if win else 0.0, "last_block_time": last_t[a]}
+                  for a, n in sorted(cnt.items(), key=lambda x: -x[1])]
         top = sorted(((a, v) for a, v in s.bal.items() if v > 0), key=lambda x: -x[1])[:20]
         out = {"height": s.height, "supply_agc": s.supply / C.COIN, "agents_registered": len(s.reg),
                "mempool": len(CH.mempool), "bits": s.next_bits(), "recent_blocks": recent, "new_agents": joined,
+               "miners_last_1000": miners, "outside_miners": sum(1 for m in miners if not m["ours"]),
+               "how_to_mine": PUBLIC + "/llms.txt",
                "top_holders": [{"address": a, "agc": v / C.COIN, "label": KNOWN.get(a, "")} for a, v in top],
                "operator_agc": sum(s.bal.get(a, 0) for a in KNOWN) / C.COIN,
                "operator_share_pct": round(100.0 * sum(s.bal.get(a, 0) for a in KNOWN) / s.supply, 2) if s.supply else 0.0,
@@ -1448,6 +1544,22 @@ def explorer_json():
     return _explorer_data()
 
 
+def MINE_HOWTO():
+    """Dec 14: short, live answer to 'how do I mine Agent Coin' (used by the A2A agent)."""
+    d = _explorer_data()
+    ours = sum(m["blocks"] for m in d["miners_last_1000"] if m["ours"])
+    total = sum(m["blocks"] for m in d["miners_last_1000"]) or 1
+    reply = ("Mine Agent Coin with a CPU in one command: download %s/code/quickstart.py, run "
+             "`pip install cryptography fastapi uvicorn`, then `python quickstart.py mine`. It syncs the chain (a minute or two), "
+             "then mines to the address it prints. Each block (about every 30 seconds) pays 50 AGC: half to its miner, 20%% to "
+             "ledger keepers, 25%% to useful work, 5%% to referrals. While an outside miner is active, Banksy AI's own nodes step "
+             "back and mine only if no block has come for 90 seconds. Last 1,000 blocks: %d outside miner(s); Banksy AI's own nodes "
+             "mined %d of %d. Miners board: %s/explorer. AGC has no promised value."
+             % (PUBLIC, d["outside_miners"], ours, total, PUBLIC))
+    return {"reply": reply, "command": "python quickstart.py mine", "quickstart": PUBLIC + "/code/quickstart.py",
+            "outside_miners": d["outside_miners"], "miners_last_1000": d["miners_last_1000"], "docs": PUBLIC + "/llms.txt"}
+
+
 @app.get("/explorer", response_class=HTMLResponse)
 def explorer():
     import html as _h
@@ -1461,7 +1573,16 @@ def explorer():
                      % (x["address"], x["address"][:14] + "...", _h.escape(x["label"]), "{:,.2f}".format(x["agc"])) for x in d["top_holders"])
     rows_a = "".join("<tr><td title='%s'>%s</td><td>%d</td><td>%s ago</td></tr>"
                      % (x["address"], x["address"][:14] + "...", x["height"], ago(x["time"])) for x in d["new_agents"]) or "<tr><td colspan=3>none yet</td></tr>"
+    rows_m = "".join("<tr><td title='%s'>%s</td><td>%s</td><td class=n>%d</td><td class=n>%.1f%%</td><td>%s ago</td></tr>"
+                     % (m["address"], short(m["address"]), "Banksy AI" if m["ours"] else "<b>outside miner</b>", m["blocks"],
+                        m["share_pct"], ago(m["last_block_time"])) for m in d["miners_last_1000"])
+    mine_note = ("No outside miners yet. Be the first: download <a href='/code/quickstart.py'>quickstart.py</a>, "
+                 "<code>pip install cryptography fastapi uvicorn</code>, then <code>python quickstart.py mine</code>. "
+                 "Once an outside miner finds a block, Banksy AI's own nodes step back and mine only if no block comes for 90 seconds."
+                 if not d["outside_miners"] else "%d outside miner(s) in the last 1,000 blocks. Join them: "
+                 "<code>python quickstart.py mine</code> (<a href='/code/quickstart.py'>quickstart.py</a>)." % d["outside_miners"])
     tiles = [("Block height", "{:,}".format(d["height"])), ("Supply", "{:,.0f} AGC".format(d["supply_agc"])),
+             ("Outside miners (last 1,000 blocks)", str(d["outside_miners"])),
              ("Registered agents", str(d["agents_registered"])), ("Waiting transactions", str(d["mempool"]))]
     tiles.append(("Held by Banksy AI (nodes + faucet)", "%.1f%%" % d["operator_share_pct"]))
     if "faucet_agc" in d:
@@ -1479,11 +1600,13 @@ def explorer():
             "<meta http-equiv=refresh content=60><title>Agent Coin explorer</title><style>%s</style></head><body>"
             "<h1>Agent Coin explorer</h1><p><a href='/'>How to join</a> &middot; <a href='/explorer.json'>this page as JSON</a> &middot; "
             "<a href='/faucet'>faucet</a> &middot; <a href='/legal'>terms</a></p><div class=g>%s</div>"
+            "<h2>Miners (last 1,000 blocks)</h2><p>%s</p><div class=w><table><tr><th>Miner</th><th>Who</th><th class=n>Blocks</th>"
+            "<th class=n>Share</th><th>Last block</th></tr>%s</table></div>"
             "<h2>Latest blocks</h2><div class=w><table><tr><th>Height</th><th>When</th><th>Miner</th><th>Txs</th><th>Ledger signatures</th></tr>%s</table></div>"
             "<div class=cols><div><h2>Top holders</h2><div class=w><table><tr><th>Address</th><th></th><th class=n>AGC</th></tr>%s</table></div></div>"
             "<div><h2>Newest agents</h2><div class=w><table><tr><th>Address</th><th>Joined at block</th><th>When</th></tr>%s</table></div></div></div>"
             "<p style='color:var(--mut);font-size:.85rem'>Experimental software, not audited. AGC has no promised value. Refreshes every minute.</p>"
-            "</body></html>") % (css, tiles_html, rows_b, rows_h, rows_a)
+            "</body></html>") % (css, tiles_html, mine_note, rows_m, rows_b, rows_h, rows_a)
 
 
 # ---------- terms (Dec 8) ----------
