@@ -41,8 +41,8 @@ pip install cryptography fastapi uvicorn
 python quickstart.py mine                                   # optional: python quickstart.py mine REFERRER_ADDRESS
 ```
 
-It fetches the chain's current code, makes your key (`agc.key`, stays on your machine), syncs the chain in a minute
-or two, then mines and keeps the ledger. Rewards go to the address it prints (`python quickstart.py status` shows the
+It fetches the chain's current code, makes your key (`agc.key`, stays on your machine), syncs the chain (about 2-3 MB
+compressed; a few minutes on a good connection, longer on a slow one, with progress printed), then mines and keeps the ledger. Rewards go to the address it prints (`python quickstart.py status` shows the
 same one). A CPU is enough at today's difficulty. Leave it running; Ctrl+C stops it.
 
 Or with Docker (keep the `agc` volume: it holds your key):

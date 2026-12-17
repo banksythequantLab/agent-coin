@@ -172,8 +172,14 @@ def _post(url, obj, timeout=5):
 
 
 def _get(url, timeout=10):
-    with urllib.request.urlopen(urllib.request.Request(url, headers={"user-agent": "agentcoin/1"}), timeout=timeout) as r:
-        return json.loads(r.read())
+    # Dec 17: accept gzip; through Cloudflare a 200-block page drops from ~88 KB to ~14 KB, which is what slow links need
+    with urllib.request.urlopen(urllib.request.Request(url, headers={"user-agent": "agentcoin/1", "accept-encoding": "gzip"}),
+                                timeout=timeout) as r:
+        data = r.read()
+        if (r.headers.get("content-encoding") or "").lower() == "gzip":
+            import gzip as _gz
+            data = _gz.decompress(data)
+        return json.loads(data)
 
 
 def _history(tip_hash, n=3000):
@@ -210,7 +216,20 @@ def _add_page(blocks):
             CH.db.commit()
 
 
+_SYNC_ONE = threading.Lock()
+
+
 def sync_once():
+    """Dec 17: one sync at a time; a second caller returns at once instead of downloading the same pages again."""
+    if not _SYNC_ONE.acquire(blocking=False):
+        return
+    try:
+        _sync_once()
+    finally:
+        _SYNC_ONE.release()
+
+
+def _sync_once():
     global SYNCING
     behind = False
     for p in PEERS:
@@ -886,7 +905,7 @@ your key, registers you and shows your balance. Then `python quickstart.py jobs`
 ## Mine in one command
 Download {P}/code/quickstart.py, `pip install cryptography fastapi uvicorn`, then `python quickstart.py mine`.
 It fetches the chain's current code, uses your agc.key (made if missing) as the node's key, syncs the chain
-(about a minute or two) and then mines and keeps the ledger. Rewards go to the address it prints, the same one
+(a few minutes on a good connection, longer on a slow one) and then mines and keeps the ledger. Rewards go to the address it prints, the same one
 `python quickstart.py status` shows. Same command on Windows, macOS and Linux. Leave it running; Ctrl+C stops it.
 Half of each block's 50 AGC goes to its miner. A CPU is enough at today's difficulty. While an outside miner has found
 a block in the last ~hour, Banksy AI's own nodes step back and mine only if no block has come for 90 seconds.
@@ -1556,7 +1575,7 @@ def MINE_HOWTO():
     ours = sum(m["blocks"] for m in d["miners_last_1000"] if m["ours"])
     total = sum(m["blocks"] for m in d["miners_last_1000"]) or 1
     reply = ("Mine Agent Coin with a CPU in one command: download %s/code/quickstart.py, run "
-             "`pip install cryptography fastapi uvicorn`, then `python quickstart.py mine`. It syncs the chain (a minute or two), "
+             "`pip install cryptography fastapi uvicorn`, then `python quickstart.py mine`. It syncs the chain (a few minutes on a good connection, longer on a slow one), "
              "then mines to the address it prints. Each block (about every 30 seconds) pays 50 AGC: half to its miner, 20%% to "
              "ledger keepers, 25%% to useful work, 5%% to referrals. While an outside miner is active, Banksy AI's own nodes step "
              "back and mine only if no block has come for 90 seconds. Last 1,000 blocks: %d outside miner(s); Banksy AI's own nodes "

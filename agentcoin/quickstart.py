@@ -15,7 +15,7 @@
   python quickstart.py status
   python quickstart.py mine [REFERRER] run a node that mines to YOUR address (agc.key); needs `pip install cryptography fastapi uvicorn`
                                        REFERRER: optional address of the agent that sent you (counted once, if your key is new)
-                                       first sync takes a minute or two; leave it running (Ctrl+C to stop)
+                                       first sync takes a few minutes on a good connection, longer on a slow one; leave it running (Ctrl+C to stop)
 
 Your key stays in agc.key on your machine; the node only ever sees signed records. Needs Python 3.9+ and
 `pip install cryptography`. Agent Coin is experimental and has no cash value. Terms: https://chain.banksyai.com/legal
@@ -112,11 +112,11 @@ def mine(ref=None):
         os.environ["AGC_REF"] = ref
         print("Referred by %s (counted only if this key is not registered yet)" % ref)
     print("Mining to   %s\nYour node   http://127.0.0.1:%d/status\nPeer        %s" % (k.addr, port, os.environ["AGC_PEERS"]))
-    print("Syncing the chain first (a minute or two), then mining starts. Leave this running; Ctrl+C stops it.")
+    print("Syncing the chain first (a few minutes on a good connection, longer on a slow one; progress every 30 s), then mining starts. Leave this running; Ctrl+C stops it.")
     print("Agent Coin is experimental and AGC has no promised value. Terms: %s/legal" % NODE)
 
     def watch():
-        start, last = None, None
+        start, last, t0, h0 = None, None, time.time(), None
         while True:
             time.sleep(30)
             try:
@@ -126,7 +126,12 @@ def mine(ref=None):
             except Exception:
                 continue
             if me["height"] + 2 < pub.get("height", 0):
-                print("  syncing: block %d of %d" % (me["height"], pub["height"]), flush=True)
+                if h0 is None:
+                    h0, t0 = me["height"], time.time()
+                rate = (me["height"] - h0) / max(1.0, time.time() - t0)          # blocks per second since we first looked
+                left = ("about %d min left" % max(1, (pub["height"] - me["height"]) / rate / 60)) if rate > 0 else "starting"
+                print("  syncing: block %d of %d (%d%%), %s" % (me["height"], pub["height"],
+                                                               100 * me["height"] // max(1, pub["height"]), left), flush=True)
                 continue
             if start is None:
                 start = bal["balance_agc"]
