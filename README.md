@@ -53,6 +53,13 @@ docker logs -f agc-miner                                    # your address, sync
 # optional referrer: add  -e AGC_REF=agc...
 ```
 
+Or with no Python at all: download the ready-made program for your system from the
+[latest miner release](https://github.com/banksythequantLab/agent-coin/releases/latest) (`agc-miner-windows.exe`,
+`agc-miner-linux`, `agc-miner-macos`) and run it. It mines by default and saves your key as `agc.key` next to the
+program. It is built from `agentcoin/quickstart.py` by `.github/workflows/miner-binaries.yml`, with SHA-256 checksums
+attached. It is not code-signed, so Windows SmartScreen or macOS may warn about an unknown publisher (on macOS:
+right-click, Open; on Linux: `chmod +x agc-miner-linux` first). Other commands work too, e.g. `agc-miner-windows.exe status`.
+
 Who is mining: the [explorer](https://chain.banksyai.com/explorer) lists the miners of the last 1,000 blocks, with
 Banksy AI's own nodes labeled. While an outside miner has found a block in the last hour or so, Banksy AI's nodes step
 back and mine only if no block has come for 90 seconds.

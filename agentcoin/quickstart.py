@@ -23,8 +23,10 @@ Your key stays in agc.key on your machine; the node only ever sees signed record
 import json, os, sys, time, urllib.parse, urllib.request
 
 NODE = os.environ.get("AGC_NODE", "https://chain.banksyai.com").rstrip("/")
-KEY = os.environ.get("AGC_KEY", "agc.key")
-HERE = os.path.dirname(os.path.abspath(__file__))
+FROZEN = bool(getattr(sys, "frozen", False))           # Dec 17: running as the ready-made agc-miner program
+HERE = os.path.dirname(os.path.abspath(sys.executable if FROZEN else __file__))   # program: files go next to it
+KEY = os.environ.get("AGC_KEY", os.path.join(HERE, "agc.key") if FROZEN else "agc.key")
+CMD = os.path.basename(sys.executable) if FROZEN else "python quickstart.py"   # how to run the other commands
 
 
 def http(path, body=None):
@@ -215,4 +217,14 @@ def main(a):
 
 
 if __name__ == "__main__":
-    main(sys.argv[1:])
+    if not FROZEN:
+        main(sys.argv[1:])
+    else:                                                 # the program mines by default (double-click) and keeps
+        try:                                              # its window open on an error so the message can be read
+            main(sys.argv[1:] or ["mine"])
+        except KeyboardInterrupt:
+            pass
+        except BaseException as e:                        # noqa: BLE001
+            print("\nStopped: %s" % (e if str(e) else type(e).__name__))
+            if os.name == "nt":
+                input("Press Enter to close this window.")

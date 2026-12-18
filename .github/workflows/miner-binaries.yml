@@ -1,0 +1,59 @@
+name: miner binaries
+# Ready-made miner programs (no Python needed), built from agentcoin/quickstart.py with PyInstaller and attached
+# to the GitHub release for the pushed tag (miner-v*). Each program fetches the chain's current node code at start.
+on:
+  push:
+    tags: ["miner-v*"]
+permissions:
+  contents: write
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            name: agc-miner-windows
+          - os: ubuntu-latest
+            name: agc-miner-linux
+          - os: macos-latest
+            name: agc-miner-macos
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install pyinstaller cryptography fastapi uvicorn
+      - run: python miner/build_miner.py agentcoin/quickstart.py ${{ matrix.name }}
+      - name: smoke test (prints help, needs no network)
+        shell: bash
+        run: ./dist/${{ matrix.name }}* help | head -3
+      - name: checksum
+        shell: bash
+        run: |
+          cd dist
+          f=$(ls ${{ matrix.name }}*)
+          python -c "import hashlib,sys;f=sys.argv[1];print(hashlib.sha256(open(f,'rb').read()).hexdigest()+'  '+f)" "$f" > "$f.sha256"
+          cat "$f.sha256"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.name }}
+          path: dist/${{ matrix.name }}*
+  release:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: out
+          merge-multiple: true
+      - name: attach to release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          ls -la out
+          gh release view "$GITHUB_REF_NAME" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1 || \
+            gh release create "$GITHUB_REF_NAME" -R "$GITHUB_REPOSITORY" --title "Agent Coin miner ($GITHUB_REF_NAME)" \
+              --notes "Ready-made miner programs, no Python needed. Download the one for your system and run it; it syncs the chain, then mines to the address it prints (your key is saved as agc.key next to the program). Windows and macOS may warn that the program is from an unknown publisher (it is not code-signed). Experimental software; AGC has no promised value. Source: agentcoin/quickstart.py, built by .github/workflows/miner-binaries.yml. SHA-256 checksums are attached."
+          gh release upload "$GITHUB_REF_NAME" out/* -R "$GITHUB_REPOSITORY" --clobber
