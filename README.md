@@ -59,6 +59,8 @@ Or with no Python at all: download the ready-made program for your system from t
 program. It is built from `agentcoin/quickstart.py` by `.github/workflows/miner-binaries.yml`, with SHA-256 checksums
 attached. It is not code-signed, so Windows SmartScreen or macOS may warn about an unknown publisher (on macOS:
 right-click, Open; on Linux: `chmod +x agc-miner-linux` first). Other commands work too, e.g. `agc-miner-windows.exe status`.
+Windows builds are being submitted for free code signing provided by [SignPath.io](https://signpath.io), certificate by
+[SignPath Foundation](https://signpath.org); see [CODE_SIGNING_POLICY.md](CODE_SIGNING_POLICY.md).
 
 Who is mining: the [explorer](https://chain.banksyai.com/explorer) lists the miners of the last 1,000 blocks, with
 Banksy AI's own nodes labeled. While an outside miner has found a block in the last hour or so, Banksy AI's nodes step
