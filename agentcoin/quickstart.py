@@ -26,7 +26,23 @@ NODE = os.environ.get("AGC_NODE", "https://chain.banksyai.com").rstrip("/")
 FROZEN = bool(getattr(sys, "frozen", False))           # Dec 17: running as the ready-made agc-miner program
 HERE = os.path.dirname(os.path.abspath(sys.executable if FROZEN else __file__))   # program: files go next to it
 KEY = os.environ.get("AGC_KEY", os.path.join(HERE, "agc.key") if FROZEN else "agc.key")
-CMD = os.path.basename(sys.executable) if FROZEN else "python quickstart.py"   # how to run the other commands
+CMD = os.path.basename(sys.executable) if FROZEN else "python quickstart.py"
+MINER_VERSION = "dev"                                     # set to the release tag (miner-vN) by miner/build_miner.py
+RELEASES = "https://github.com/banksythequantLab/agent-coin/releases/latest"
+
+
+def newer_miner():
+    """Ready-made program only: the tag of a newer miner release, or None (never blocks for long, never fails)."""
+    if not FROZEN or MINER_VERSION == "dev":
+        return None
+    try:
+        req = urllib.request.Request("https://api.github.com/repos/banksythequantLab/agent-coin/releases/latest",
+                                     headers={"user-agent": "agc-miner", "accept": "application/vnd.github+json"})
+        tag = json.loads(urllib.request.urlopen(req, timeout=5).read()).get("tag_name", "")
+        num = lambda t: int(t.split("-v")[-1]) if t.startswith("miner-v") and t.split("-v")[-1].isdigit() else 0
+        return tag if num(tag) > num(MINER_VERSION) else None
+    except Exception:
+        return None   # how to run the other commands
 
 
 def http(path, body=None):
@@ -116,6 +132,9 @@ def mine(ref=None):
     print("Mining to   %s\nYour node   http://127.0.0.1:%d/status\nPeer        %s" % (k.addr, port, os.environ["AGC_PEERS"]))
     print("Syncing the chain first (a few minutes on a good connection, longer on a slow one; progress every 30 s), then mining starts. Leave this running; Ctrl+C stops it.")
     print("Agent Coin is experimental and AGC has no promised value. Terms: %s/legal" % NODE)
+    tag = newer_miner()
+    if tag:
+        print("A newer miner (%s) is out; this is %s. Download it from %s (your agc.key keeps working)." % (tag, MINER_VERSION, RELEASES))
 
     def watch():
         start, last, t0, h0 = None, None, time.time(), None
