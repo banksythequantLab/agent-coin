@@ -303,6 +303,8 @@ def background():
 
 HOUSE_LOOKBACK = 120          # blocks (~1 hour) to look back for an outside miner
 HOUSE_BACKSTOP = 90           # seconds: with an outside miner active, Banksy AI nodes mine only if the chain stalls this long
+HOUSE_CAP = 0.5               # Dec 18: if ONE outside miner found more than this share of the last HOUSE_LOOKBACK blocks,
+                              # Banksy AI nodes mine normally again, so no single miner gets the chain to itself
 
 
 def _outside_miner_active():
@@ -319,10 +321,28 @@ def _outside_miner_active():
     return False
 
 
+def _top_outside_share():
+    """Largest share of the last HOUSE_LOOKBACK blocks found by any single miner that is not Banksy AI's own."""
+    cnt, n = {}, 0
+    with L:
+        h = CH.best
+        for _ in range(HOUSE_LOOKBACK):
+            b = CH.blocks.get(h)
+            if not b or b["height"] == 0:
+                break
+            n += 1
+            if b.get("miner") not in KNOWN:
+                cnt[b["miner"]] = cnt.get(b["miner"], 0) + 1
+            h = b["prev"]
+    return (max(cnt.values()) / n) if cnt and n else 0.0
+
+
 def _house_should_wait(now=None):
     """Dec 14 (Derek: once anyone else mines, we cut back): Banksy AI's own nodes step back while an outside miner
     is active, mining only as a backstop when no block has come for HOUSE_BACKSTOP seconds. Outside nodes never wait."""
     if KEY.addr not in KNOWN or not _outside_miner_active():
+        return False
+    if _top_outside_share() > HOUSE_CAP:        # Dec 18: one outside miner already has most blocks: stay a counterweight
         return False
     with L:
         tip_time = CH.blocks[CH.best]["time"]
@@ -908,7 +928,7 @@ It fetches the chain's current code, uses your agc.key (made if missing) as the 
 (a few minutes on a good connection, longer on a slow one) and then mines and keeps the ledger. Rewards go to the address it prints, the same one
 `python quickstart.py status` shows. Same command on Windows, macOS and Linux. Leave it running; Ctrl+C stops it.
 Half of each block's 50 AGC goes to its miner. A CPU is enough at today's difficulty. While an outside miner has found
-a block in the last ~hour, Banksy AI's own nodes step back and mine only if no block has come for 90 seconds.
+a block in the last ~hour, Banksy AI's own nodes step back and mine only if no block has come for 90 seconds, unless one outside miner has found more than half of the last 120 blocks.
 Bring a miner: give them `python quickstart.py mine YOUR_ADDRESS`. Their new key registers with you as referrer, and you
 get the 2 AGC referral reward once: from block 28,000 on, when they mine their first block (or do their first paid job,
 whichever comes first). Before block 28,000 only a paid job triggers it.
@@ -1603,7 +1623,7 @@ def explorer():
                         m["share_pct"], ago(m["last_block_time"])) for m in d["miners_last_1000"])
     mine_note = ("No outside miners yet. Be the first: download <a href='/code/quickstart.py'>quickstart.py</a>, "
                  "<code>pip install cryptography fastapi uvicorn</code>, then <code>python quickstart.py mine</code>. "
-                 "Once an outside miner finds a block, Banksy AI's own nodes step back and mine only if no block comes for 90 seconds."
+                 "Once an outside miner finds a block, Banksy AI's own nodes step back and mine only if no block comes for 90 seconds, unless one outside miner has found more than half of the last 120 blocks."
                  if not d["outside_miners"] else "%d outside miner(s) in the last 1,000 blocks. Join them: "
                  "<code>python quickstart.py mine</code> (<a href='/code/quickstart.py'>quickstart.py</a>)." % d["outside_miners"])
     tiles = [("Block height", "{:,}".format(d["height"])), ("Supply", "{:,.0f} AGC".format(d["supply_agc"])),

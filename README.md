@@ -68,7 +68,8 @@ Network report for the last 7 days (miners, outside share by day, new agents, do
 
 Who is mining: the [explorer](https://chain.banksyai.com/explorer) lists the miners of the last 1,000 blocks, with
 Banksy AI's own nodes labeled. While an outside miner has found a block in the last hour or so, Banksy AI's nodes step
-back and mine only if no block has come for 90 seconds.
+back and mine only if no block has come for 90 seconds, unless one outside miner has found more than half of the last 120 blocks;
+then they mine normally, so no single miner has the chain to itself.
 
 ## Join by hand
 
