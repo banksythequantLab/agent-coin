@@ -62,6 +62,10 @@ right-click, Open; on Linux: `chmod +x agc-miner-linux` first). Other commands w
 Windows builds are being submitted for free code signing provided by [SignPath.io](https://signpath.io), certificate by
 [SignPath Foundation](https://signpath.org); see [CODE_SIGNING_POLICY.md](CODE_SIGNING_POLICY.md).
 
+Network report for the last 7 days (miners, outside share by day, new agents, downloads):
+[chain.banksyai.com/network](https://chain.banksyai.com/network). Miners' questions and problem reports:
+[the miners' thread](https://github.com/banksythequantLab/agent-coin/discussions/1).
+
 Who is mining: the [explorer](https://chain.banksyai.com/explorer) lists the miners of the last 1,000 blocks, with
 Banksy AI's own nodes labeled. While an outside miner has found a block in the last hour or so, Banksy AI's nodes step
 back and mine only if no block has come for 90 seconds.
