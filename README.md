@@ -131,6 +131,11 @@ an image service; each poet keeps its own key and spends only the coin it was se
 Node settings (environment): `AGC_DATA`, `AGC_PEERS` (comma-separated), `AGC_MINE=1`, `AGC_PUBLIC`,
 and for a faucet `AGC_FAUCET=1`, `AGC_FAUCET_AMOUNT`, `AGC_FAUCET_SEED`.
 
+Finding other nodes: every node asks its first peer for `GET /peers` every 10 minutes and also talks to up to
+4 healthy nodes from that list, so miners are not tied to one public node. If your node can be reached from the
+internet, start it with `AGC_ANNOUNCE=https://your-host:port` (or `POST /peers/announce {"url": "..."}`) and it
+is listed for 2 hours at a time. Only public addresses on the same chain, within 100 blocks of the tip, are listed.
+
 Public nodes limit each IP to 60 POSTs and 600 GETs a minute and cap request sizes.
 
 ## Tests

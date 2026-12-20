@@ -190,7 +190,7 @@ def _history(tip_hash, n=3000):
 
 def gossip(path, obj):
     def run():
-        for p in PEERS:
+        for p in all_peers():
             try:
                 r = _post(p + path, obj)
                 if path == "/block" and r.get("result") == "orphan":
@@ -232,7 +232,7 @@ def sync_once():
 def _sync_once():
     global SYNCING
     behind = False
-    for p in PEERS:
+    for p in all_peers():
         try:                                            # pull the peer's pending txs (it may not be able to reach us)
             for tx in _get(p + "/mempool")[:500]:
                 with L:
@@ -381,7 +381,7 @@ def status():
         s = CH.state
         return {"chain": C.CHAIN_ID, "height": s.height, "tip": CH.best, "cum_work": str(CH.cum[CH.best]),
                 "bits": s.next_bits(), "supply_agc": s.supply / C.COIN, "mempool": len(CH.mempool),
-                "agents_registered": len(s.reg), "node_address": KEY.addr, "mining": MINE, "peers": PEERS}
+                "agents_registered": len(s.reg), "node_address": KEY.addr, "mining": MINE, "peers": all_peers()}
 
 
 @app.get("/blocks")
@@ -2243,3 +2243,138 @@ def digest():
         "".join(li(w) for w in works) or "<li>None this week.</li>",
         "".join("<li>%s <span class=m>(%s, %s)</span></li>" % (_h.escape(j["title"]), _h.escape(j["service"]), "paid" if j.get("receipt_txid") else j["state"]) for j in jobs[:30]) or "<li>None this week.</li>")
 
+
+
+# ---------- peer discovery (Dec 19) ----------
+EXTRA_PEERS = []                                     # healthy peers learned from /peers, used next to PEERS
+_EXTRA_FAILS = {}
+_ANNOUNCED = {}                                      # url -> {"last_seen", "height", "node_address"} (kept for 2 hours)
+ANNOUNCE_URL = os.environ.get("AGC_ANNOUNCE", "").strip().rstrip("/")
+DISCOVER_SECS = int(os.environ.get("AGC_DISCOVER_SECS", "600"))
+MAX_EXTRA = 4
+_ALLOW_PRIVATE = os.environ.get("AGC_PEERS_ALLOW_PRIVATE") == "1"     # tests only
+
+
+def all_peers():
+    me = {SELF_URL.rstrip("/"), ANNOUNCE_URL}
+    return PEERS + [p for p in EXTRA_PEERS if p not in PEERS and p not in me]
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *a, **k):
+        return None
+
+
+def _public_url_ok(url):
+    """http(s) URL whose host resolves only to public addresses (no loopback, private, link-local...)."""
+    import ipaddress, socket, urllib.parse
+    try:
+        u = urllib.parse.urlparse(url)
+        if u.scheme not in ("http", "https") or not u.hostname or u.username or u.password or len(url) > 200:
+            return False
+        if _ALLOW_PRIVATE:
+            return True
+        addrs = {ai[4][0] for ai in socket.getaddrinfo(u.hostname, u.port or (443 if u.scheme == "https" else 80))}
+        return bool(addrs) and all(ipaddress.ip_address(a.split("%")[0]).is_global for a in addrs)
+    except Exception:
+        return False
+
+
+def _peer_status(url, timeout=5):
+    """The /status of a candidate peer, or None if it is unreachable, redirects, or is on another chain."""
+    try:
+        op = urllib.request.build_opener(_NoRedirect)
+        with op.open(urllib.request.Request(url + "/status", headers={"user-agent": "agentcoin/1"}), timeout=timeout) as r:
+            st = json.loads(r.read(200000))
+        return st if st.get("chain") == C.CHAIN_ID and isinstance(st.get("height"), int) else None
+    except Exception:
+        return None
+
+
+@app.get("/peers")
+def peers_list():
+    now = time.time()
+    for u in [u for u, v in _ANNOUNCED.items() if now - v["last_seen"] > 7200]:
+        _ANNOUNCED.pop(u, None)
+    own = [u for u in (ANNOUNCE_URL, PUBLIC.rstrip("/") if PUBLIC.startswith("https://") else "") if u]
+    listed = own + [u for u in sorted(_ANNOUNCED, key=lambda u: -_ANNOUNCED[u]["last_seen"]) if u not in own]
+    return {"peers": listed[:50],
+            "note": "Public Agent Coin nodes known to be up in the last 2 hours. A node reachable from the internet can be "
+                    "listed: POST /peers/announce {\"url\": \"https://your-host:port\"} (or start it with AGC_ANNOUNCE=that URL)."}
+
+
+@app.post("/peers/announce")
+async def peers_announce(request: Request):
+    try:
+        url = str((await request.json()).get("url", "")).strip().rstrip("/")
+    except Exception:
+        return JSONResponse({"ok": False, "reason": "send JSON {\"url\": \"https://host:port\"}"}, 400)
+    if url in _ANNOUNCED and time.time() - _ANNOUNCED[url]["last_seen"] < 300:
+        return {"ok": True, "listed": True, "note": "already listed"}
+    if not _public_url_ok(url):
+        return JSONResponse({"ok": False, "reason": "the url must be http(s) and reach a public internet address"}, 400)
+    import asyncio
+    st = await asyncio.get_running_loop().run_in_executor(None, _peer_status, url)
+    with L:
+        ours = CH.state.height
+    if not st:
+        return JSONResponse({"ok": False, "reason": "could not read %s/status (no redirects) on chain %s" % (url, C.CHAIN_ID)}, 400)
+    if abs(st["height"] - ours) > 100:
+        return JSONResponse({"ok": False, "reason": "its height %d is too far from ours (%d); sync first" % (st["height"], ours)}, 400)
+    if len(_ANNOUNCED) >= 200 and url not in _ANNOUNCED:
+        return JSONResponse({"ok": False, "reason": "peer list is full; try again later"}, 429)
+    _ANNOUNCED[url] = {"last_seen": time.time(), "height": st["height"], "node_address": st.get("node_address", "")}
+    return {"ok": True, "listed": True}
+
+
+def _discover():
+    """Ask the first configured peer for /peers; keep up to MAX_EXTRA healthy ones; announce our own URL if set."""
+    if not PEERS:
+        return
+    if ANNOUNCE_URL:
+        for p in PEERS:
+            try:
+                _post(p + "/peers/announce", {"url": ANNOUNCE_URL}, timeout=20)
+            except Exception:
+                pass
+    for p in list(EXTRA_PEERS):                      # drop extras that stopped answering
+        if _peer_status(p):
+            _EXTRA_FAILS.pop(p, None)
+        else:
+            _EXTRA_FAILS[p] = _EXTRA_FAILS.get(p, 0) + 1
+            if _EXTRA_FAILS[p] >= 3:
+                EXTRA_PEERS.remove(p); _EXTRA_FAILS.pop(p, None)
+    try:
+        cands = _get(PEERS[0] + "/peers", timeout=15).get("peers", [])
+    except Exception:
+        return
+    me = {SELF_URL.rstrip("/"), ANNOUNCE_URL}
+    known = {KEY.addr}                               # skip a second route to a node we already talk to
+    for p in PEERS + EXTRA_PEERS:
+        st = _peer_status(p)
+        if st:
+            known.add(st.get("node_address"))
+    for u in cands:
+        if len(EXTRA_PEERS) >= MAX_EXTRA:
+            break
+        u = str(u).rstrip("/")
+        if u in PEERS or u in EXTRA_PEERS or u in me or not _public_url_ok(u):
+            continue
+        st = _peer_status(u)
+        if st and st.get("node_address") not in known:
+            EXTRA_PEERS.append(u)
+            known.add(st.get("node_address"))
+
+
+def _discover_loop():
+    time.sleep(30)
+    while True:
+        try:
+            _discover()
+        except Exception:
+            pass
+        time.sleep(DISCOVER_SECS)
+
+
+if PEERS:
+    threading.Thread(target=_discover_loop, daemon=True).start()
